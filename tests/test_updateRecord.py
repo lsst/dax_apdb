@@ -125,12 +125,13 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             update_time_ns=self.update_time_ns1,
             update_order=0,
             diaObjectId=321,
+            validityStartMjdTai=59999.0,
             validityEndMjdTai=60000.0,
             nDiaSources=None,
             ra=45.0,
             dec=-45.0,
         )
-        self.assertEqual(record.record_id(), (("diaObjectId", 321),))
+        self.assertEqual(record.record_id(), (("diaObjectId", 321), ("validityStartMjdTai", 59999.0)))
         self.assertEqual(record.record_payload(), (("validityEndMjdTai", 60000.0),))
 
         record_json = record.to_json()
@@ -139,6 +140,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             record_dict,
             {
                 "diaObjectId": 321,
+                "validityStartMjdTai": 59999.0,
                 "validityEndMjdTai": 60000.0,
                 "nDiaSources": None,
                 "ra": 45.0,
@@ -156,12 +158,13 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             update_time_ns=self.update_time_ns1,
             update_order=0,
             diaObjectId=321,
+            validityStartMjdTai=59999.0,
             validityEndMjdTai=60000.0,
             nDiaSources=3,
             ra=45.0,
             dec=-45.0,
         )
-        self.assertEqual(record.record_id(), (("diaObjectId", 321),))
+        self.assertEqual(record.record_id(), (("diaObjectId", 321), ("validityStartMjdTai", 59999.0)))
         self.assertEqual(record.record_payload(), (("validityEndMjdTai", 60000.0), ("nDiaSources", 3)))
 
     def test_update_n_dia_sources(self) -> None:
@@ -170,11 +173,12 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             update_time_ns=self.update_time_ns1,
             update_order=0,
             diaObjectId=321,
+            validityStartMjdTai=59999.0,
             nDiaSources=6,
             ra=45.0,
             dec=-45.0,
         )
-        self.assertEqual(record.record_id(), (("diaObjectId", 321),))
+        self.assertEqual(record.record_id(), (("diaObjectId", 321), ("validityStartMjdTai", 59999.0)))
         self.assertEqual(record.record_payload(), (("nDiaSources", 6),))
 
         record_json = record.to_json()
@@ -183,6 +187,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             record_dict,
             {
                 "diaObjectId": 321,
+                "validityStartMjdTai": 59999.0,
                 "nDiaSources": 6,
                 "ra": 45.0,
                 "dec": -45.0,

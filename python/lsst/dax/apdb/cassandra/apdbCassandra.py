@@ -31,6 +31,7 @@ import uuid
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Set
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -743,7 +744,10 @@ class ApdbCassandra(Apdb):
             for source_id, diaObjectId in idMap.items()
         }
         all_object_ids = new_object_ids | current_object_ids
-        found_objects = self._get_diaobject_data(all_object_ids, "apdb_part", "ra", "dec", "nDiaSources")
+        validity_start_column = self._timestamp_column_name("validityStart")
+        found_objects = self._get_diaobject_data(
+            all_object_ids, "apdb_part", "ra", "dec", "nDiaSources", validity_start_column
+        )
 
         if missing_ids := (
             {row.diaObjectId for row in all_object_ids} - {row.diaObjectId for row in found_objects}
@@ -822,6 +826,7 @@ class ApdbCassandra(Apdb):
             if decrement_nDiaSources:
                 increments.subtract(row.diaObjectId for row in found_sources)
 
+            get_validity_start = attrgetter(validity_start_column)
             for row in found_objects:
                 if increments.get(row.diaObjectId):
                     nDiaSources = row.nDiaSources + increments[row.diaObjectId]
@@ -829,9 +834,22 @@ class ApdbCassandra(Apdb):
 
                     # Also send updated values to replica.
                     if context.schema.replication_enabled:
+                        # Replication uses MJD timestamps but this code still
+                        # supports datetime timestamps, need to convert.
+                        # Datetime support will be dropped at some point, no
+                        # need to make it look nice.
+                        if self._schema.has_mjd_timestamps:
+                            validity_start = cast(float, get_validity_start(row))
+                        else:
+                            dt = get_validity_start(row)
+                            validity_start = float(
+                                astropy.time.Time(dt, format="datetime", scale="utc").tai.mjd
+                            )
+
                         update_records.append(
                             ApdbUpdateNDiaSourcesRecord(
                                 diaObjectId=row.diaObjectId,
+                                validityStartMjdTai=validity_start,
                                 ra=row.ra,
                                 dec=row.dec,
                                 nDiaSources=nDiaSources,
@@ -867,18 +885,20 @@ class ApdbCassandra(Apdb):
             context.partitioner, objects, pad_arcsec
         )
 
-        # Check that all objects exist.
+        validity_start_column = self._timestamp_column_name("validityStart")
+
+        # Check that all objects exist and get validity start.
         table_name = context.schema.tableName(ApdbTables.DiaObjectLast)
         statements: list[tuple] = []
         for apdb_part, diaObjectIds in partitioned_object_ids.items():
-            query = Select(self._keyspace, table_name, ["apdb_part", "diaObjectId"])
+            query = Select(self._keyspace, table_name, ["apdb_part", "diaObjectId", validity_start_column])
             query = query.where(C("apdb_part") == apdb_part)
             query = query.where(C("diaObjectId").in_(diaObjectIds))
             statements.append(context.stmt_factory.with_params(query, prepare=False))
 
         with self._timer("select_time", tags={"table": table_name, "method": "setValidityEnd"}) as timer:
             records = cast(
-                list[tuple[int, int]],
+                list[tuple[int, int, float | datetime.datetime]],
                 select_concurrent(
                     context.session,
                     statements,
@@ -905,7 +925,7 @@ class ApdbCassandra(Apdb):
 
         # Group by partitions again.
         grouped_object_ids: dict[int, list[int]] = defaultdict(list)
-        for apdb_part, diaObjectId in records:
+        for apdb_part, diaObjectId, _ in records:
             grouped_object_ids[apdb_part].append(diaObjectId)
 
         # Remove all matching rows from DiaObjectLast.
@@ -931,6 +951,18 @@ class ApdbCassandra(Apdb):
 
         # If repication is enabled then send all updates.
         if context.schema.replication_enabled:
+            # Replication uses MJD timestamps but this code still supports
+            # datetime timestamps, need to convert. Datetime support will be
+            # dropped at some point, no need to make it look nice.
+            id_to_validity: dict[int, float]
+            if self._schema.has_mjd_timestamps:
+                id_to_validity = {rec[1]: cast(float, rec[2]) for rec in records}
+            else:
+                id_to_validity = {
+                    rec[1]: float(astropy.time.Time(rec[2], format="datetime", scale="utc").tai.mjd)
+                    for rec in records
+                }
+
             current_time = self._current_time()
             current_time_ns = int(current_time.unix_tai * 1e9)
             replica_chunk = ReplicaChunk.make_replica_chunk(current_time, config.replica_chunk_seconds)
@@ -938,6 +970,7 @@ class ApdbCassandra(Apdb):
             update_records = [
                 ApdbCloseDiaObjectValidityRecord(
                     diaObjectId=obj.diaObjectId,
+                    validityStartMjdTai=id_to_validity[obj.diaObjectId],
                     ra=obj.ra,
                     dec=obj.dec,
                     update_time_ns=current_time_ns,
