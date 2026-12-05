@@ -358,7 +358,7 @@ class ApdbTest(TestCaseMixin, ABC):
             visit_time = self.visit_time
 
             # make catalog with Objects
-            catalog = makeObjectCatalog(region, 100)
+            catalog = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
 
             # store catalog
             apdb.store(visit_time, catalog)
@@ -376,7 +376,7 @@ class ApdbTest(TestCaseMixin, ABC):
             region = self.make_region()
             visit_time = self.visit_time
             # make catalog with no Objects
-            catalog = makeObjectCatalog(region, 0)
+            catalog = makeObjectCatalog(region, 0, use_mjd=self.use_mjd)
 
             with self.assertLogs("lsst.dax.apdb", level="DEBUG") as cm:
                 apdb.store(visit_time, catalog)
@@ -400,11 +400,11 @@ class ApdbTest(TestCaseMixin, ABC):
 
             # Store one object at two different positions.
             visit_time1 = self.visit_time
-            catalog1 = makeObjectCatalog(lonlat1, 1)
+            catalog1 = makeObjectCatalog(lonlat1, 1, use_mjd=self.use_mjd)
             apdb.store(visit_time1, catalog1)
 
             visit_time2 = visit_time1 + astropy.time.TimeDelta(120.0, format="sec")
-            catalog1 = makeObjectCatalog(lonlat2, 1)
+            catalog1 = makeObjectCatalog(lonlat2, 1, use_mjd=self.use_mjd)
             apdb.store(visit_time2, catalog1)
 
             # Make region covering both points.
@@ -424,7 +424,7 @@ class ApdbTest(TestCaseMixin, ABC):
             visit_time = self.visit_time
 
             # have to store Objects first
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
             oids = list(objects["diaObjectId"])
             sources = makeSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
 
@@ -459,7 +459,7 @@ class ApdbTest(TestCaseMixin, ABC):
             visit_time = self.visit_time
 
             # have to store Objects first
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
             oids = list(objects["diaObjectId"])
             catalog = makeForcedSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
 
@@ -488,7 +488,7 @@ class ApdbTest(TestCaseMixin, ABC):
             visit_time = self.visit_time
 
             # have to store Objects first
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
             sources = makeSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
             # Reset some diaObjectIds to NULL.
             sources.loc[0:10, "diaObjectId"] = None
@@ -512,7 +512,7 @@ class ApdbTest(TestCaseMixin, ABC):
             # Cassandra has a millisecond precision, so subtract 1ms to allow
             # for truncated returned values.
             time_before = makeTimestamp(self.processing_time, self.use_mjd, -1)
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
             oids = list(objects["diaObjectId"])
             catalog = makeForcedSourceCatalog(
                 objects, visit_time, processing_time=self.processing_time, use_mjd=self.use_mjd
@@ -544,9 +544,9 @@ class ApdbTest(TestCaseMixin, ABC):
             region2 = self.make_region((-1.0, 1.0, -1.0))
             region3 = self.make_region((-1.0, -1.0, -1.0))
             nobj = 100
-            objects1 = makeObjectCatalog(region1, nobj)
-            objects2 = makeObjectCatalog(region2, nobj, start_id=nobj * 2)
-            objects3 = makeObjectCatalog(region3, nobj, start_id=nobj * 4)
+            objects1 = makeObjectCatalog(region1, nobj, use_mjd=self.use_mjd)
+            objects2 = makeObjectCatalog(region2, nobj, start_id=nobj * 2, use_mjd=self.use_mjd)
+            objects3 = makeObjectCatalog(region3, nobj, start_id=nobj * 4, use_mjd=self.use_mjd)
 
             visits = [
                 (astropy.time.Time("2021-01-01T00:00:00", format="isot", scale="tai"), objects1),
@@ -584,9 +584,9 @@ class ApdbTest(TestCaseMixin, ABC):
             region2 = self.make_region((-1.0, 1.0, -1.0))
             region3 = self.make_region((-1.0, -1.0, -1.0))
             nobj = 100
-            objects1 = makeObjectCatalog(region1, nobj)
-            objects2 = makeObjectCatalog(region2, nobj, start_id=nobj * 2)
-            objects3 = makeObjectCatalog(region3, nobj, start_id=nobj * 4)
+            objects1 = makeObjectCatalog(region1, nobj, use_mjd=self.use_mjd)
+            objects2 = makeObjectCatalog(region2, nobj, start_id=nobj * 2, use_mjd=self.use_mjd)
+            objects3 = makeObjectCatalog(region3, nobj, start_id=nobj * 4, use_mjd=self.use_mjd)
 
             visits = [
                 (astropy.time.Time("2021-01-01T00:00:00", format="isot", scale="tai"), objects1),
@@ -634,11 +634,11 @@ class ApdbTest(TestCaseMixin, ABC):
             region2 = self.make_region(lonlat2)
 
             # Store 3 objects and sources at the same position in each region.
-            objects = makeObjectCatalog(lonlat1, 3, start_id=100)
+            objects = makeObjectCatalog(lonlat1, 3, start_id=100, use_mjd=self.use_mjd)
             sources = makeSourceCatalog(objects, visit_time, start_id=1000, use_mjd=self.use_mjd)
             apdb.store(visit_time, objects, sources)
 
-            objects = makeObjectCatalog(lonlat2, 3, start_id=200)
+            objects = makeObjectCatalog(lonlat2, 3, start_id=200, use_mjd=self.use_mjd)
             sources = makeSourceCatalog(objects, visit_time, start_id=2000, use_mjd=self.use_mjd)
             apdb.store(visit_time, objects, sources)
 
@@ -719,7 +719,7 @@ class ApdbTest(TestCaseMixin, ABC):
             visit_time = self.visit_time
 
             # make catalog with Objects
-            catalog = makeObjectCatalog(region, 100)
+            catalog = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
 
             # store catalog
             apdb.store(visit_time, catalog)
@@ -770,7 +770,7 @@ class ApdbTest(TestCaseMixin, ABC):
             region = self.make_region()
 
             # make catalog with Objects
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
 
             visit_time1 = astropy.time.Time("2021-01-01T00:00:00", format="isot", scale="tai")
             dedup_time1 = astropy.time.Time("2021-01-01T12:00:00", format="isot", scale="tai")
@@ -833,12 +833,12 @@ class ApdbTest(TestCaseMixin, ABC):
             # The code originally updated nDiaSources so there are objects with
             # nDiaSources > 1, but we dropped that option.
             visit_time1 = astropy.time.Time("2021-01-01T00:00:00", format="isot", scale="tai")
-            objects1 = makeObjectCatalog(lonlat1, 3, start_id=100)
+            objects1 = makeObjectCatalog(lonlat1, 3, start_id=100, use_mjd=self.use_mjd)
             sources1 = makeSourceCatalog(objects1, visit_time1, start_id=1000, use_mjd=self.use_mjd)
             apdb.store(visit_time1, objects1, sources1)
 
             visit_time2 = astropy.time.Time("2021-01-01T00:01:00", format="isot", scale="tai")
-            objects2 = makeObjectCatalog(lonlat2, 3, start_id=200)
+            objects2 = makeObjectCatalog(lonlat2, 3, start_id=200, use_mjd=self.use_mjd)
             sources2 = makeSourceCatalog(objects2, visit_time2, start_id=2000, use_mjd=self.use_mjd)
             apdb.store(visit_time2, objects2, sources2)
 
@@ -922,7 +922,7 @@ class ApdbTest(TestCaseMixin, ABC):
             region = self.make_region(lonlat)
 
             # Store 3 objects and sources at the same position in each region.
-            objects = makeObjectCatalog(lonlat, 3, start_id=100)
+            objects = makeObjectCatalog(lonlat, 3, start_id=100, use_mjd=self.use_mjd)
             fsources = makeForcedSourceCatalog(objects, self.visit_time, use_mjd=self.use_mjd)
             apdb.store(self.visit_time, objects, None, fsources)
 
@@ -986,8 +986,8 @@ class ApdbTest(TestCaseMixin, ABC):
             region1 = self.make_region((1.0, 1.0, -1.0))
             region2 = self.make_region((-1.0, -1.0, -1.0))
             nobj = 100
-            objects1 = makeObjectCatalog(region1, nobj)
-            objects2 = makeObjectCatalog(region2, nobj, start_id=nobj * 2)
+            objects1 = makeObjectCatalog(region1, nobj, use_mjd=self.use_mjd)
+            objects2 = makeObjectCatalog(region2, nobj, start_id=nobj * 2, use_mjd=self.use_mjd)
 
             # With the default 10 minutes replica chunk window we should have 4
             # records.
@@ -1104,7 +1104,7 @@ class ApdbTest(TestCaseMixin, ABC):
         with closing(Apdb.from_config(config)) as apdb:
             region = self.make_region()
             visit_time = self.visit_time
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
             oids = list(objects["diaObjectId"])
             sources = makeSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
             apdb.store(visit_time, objects, sources)
@@ -1207,7 +1207,7 @@ class ApdbTest(TestCaseMixin, ABC):
             visit_time2 = astropy.time.Time("2021-12-27T00:00:03", format="isot", scale="tai")
             one_sec = astropy.time.TimeDelta(1.0, format="sec")
 
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
             oids = list(objects["diaObjectId"])
             sources = makeSourceCatalog(objects, src_time1, 0, use_mjd=self.use_mjd)
             apdb.store(src_time1, objects, sources)
@@ -1255,7 +1255,7 @@ class ApdbTest(TestCaseMixin, ABC):
             visit_time2 = astropy.time.Time("2021-12-27T00:00:03", format="isot", scale="tai")
             one_sec = astropy.time.TimeDelta(1.0, format="sec")
 
-            objects = makeObjectCatalog(region, 100)
+            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
             oids = list(objects["diaObjectId"])
             sources = makeForcedSourceCatalog(objects, src_time1, 1, use_mjd=self.use_mjd)
             apdb.store(src_time1, objects, forced_sources=sources)

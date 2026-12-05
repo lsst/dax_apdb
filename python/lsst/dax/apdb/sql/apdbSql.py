@@ -34,7 +34,8 @@ import warnings
 from collections import Counter
 from collections.abc import Iterable, Mapping, MutableMapping
 from contextlib import closing
-from typing import TYPE_CHECKING, Any
+from operator import attrgetter
+from typing import TYPE_CHECKING, Any, cast
 
 import astropy.time
 import numpy as np
@@ -792,7 +793,10 @@ class ApdbSql(Apdb):
             # nDiaSources count for current and new records because we want to
             # send updated values to replica.
             all_object_ids = new_object_ids | set(original_object_ids.values())
-            found_objects = self._get_diaobject_data(conn, all_object_ids, "ra", "dec", "nDiaSources")
+            validity_start_column = self._timestamp_column_name("validityStart")
+            found_objects = self._get_diaobject_data(
+                conn, all_object_ids, "ra", "dec", "nDiaSources", validity_start_column
+            )
             if missing_ids := (new_object_ids - {row.diaObjectId for row in found_objects}):
                 raise LookupError(f"Some object IDs are missing from DiaObject table: {missing_ids}")
 
@@ -849,11 +853,25 @@ class ApdbSql(Apdb):
 
                 # Also send updated values to replica.
                 if self._schema.replication_enabled:
+                    get_validity_start = attrgetter(validity_start_column)
                     for diaObjectId, increment in increments.items():
                         dia_object = found_objects_by_id[diaObjectId]
+                        # Replication uses MJD timestamps but this code still
+                        # supports datetime timestamps, need to convert.
+                        # Datetime support will be dropped at some point, no
+                        # need to make it look nice.
+                        if self.schema.has_mjd_timestamps:
+                            validity_start = cast(float, get_validity_start(dia_object))
+                        else:
+                            dt = get_validity_start(dia_object)
+                            validity_start = float(
+                                astropy.time.Time(dt, format="datetime", scale="utc").tai.mjd
+                            )
+
                         update_records.append(
                             ApdbUpdateNDiaSourcesRecord(
                                 diaObjectId=diaObjectId,
+                                validityStartMjdTai=validity_start,
                                 ra=dia_object.ra,
                                 dec=dia_object.dec,
                                 nDiaSources=dia_object.nDiaSources + increment,
@@ -890,20 +908,21 @@ class ApdbSql(Apdb):
 
         requested_ids = {obj.diaObjectId for obj in objects}
 
+        validity_start_column = self._timestamp_column_name("validityStart")
         validity_end_column = self._timestamp_column_name("validityEnd")
         validityEnd_value = self._timestamp_column_value(validityEnd)
 
         # Find all matching DiaObjects with validityEnd = NULL.
         table = self._schema.get_table(ApdbTables.DiaObject)
-        query = sql.select(table.columns["diaObjectId"]).where(
+        query = sql.select(table.columns["diaObjectId"], table.columns[validity_start_column]).where(
             sqlalchemy.and_(
                 table.columns["diaObjectId"].in_(sorted(requested_ids)),
                 table.columns[validity_end_column].is_(None),
             )
         )
 
-        result = conn.execute(query)
-        found_ids = set(result.scalars())
+        found_objects = list(conn.execute(query))
+        found_ids = {row[0] for row in found_objects}
 
         # Check that we found all that is requested.
         if raise_on_missing_id:
@@ -946,6 +965,18 @@ class ApdbSql(Apdb):
 
         # If replication is enabled then send all updates.
         if self._schema.replication_enabled:
+            # Replication uses MJD timestamps but this code still supports
+            # datetime timestamps, need to convert. Datetime support will be
+            # dropped at some point, no need to make it look nice.
+            id_to_validity: dict[int, float]
+            if self.schema.has_mjd_timestamps:
+                id_to_validity = {rec[0]: cast(float, rec[1]) for rec in found_objects}
+            else:
+                id_to_validity = {
+                    rec[0]: float(astropy.time.Time(rec[1], format="datetime", scale="utc").tai.mjd)
+                    for rec in found_objects
+                }
+
             current_time = self._current_time()
             current_time_ns = int(current_time.unix_tai * 1e9)
             replica_chunk = ReplicaChunk.make_replica_chunk(current_time, self.config.replica_chunk_seconds)
@@ -953,6 +984,7 @@ class ApdbSql(Apdb):
             update_records = [
                 ApdbCloseDiaObjectValidityRecord(
                     diaObjectId=obj.diaObjectId,
+                    validityStartMjdTai=id_to_validity[obj.diaObjectId],
                     ra=obj.ra,
                     dec=obj.dec,
                     update_time_ns=current_time_ns,

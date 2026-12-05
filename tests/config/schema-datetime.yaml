@@ -332,6 +332,11 @@ tables:
     nullable: false
     description: Unique id.
     ivoa:ucd: meta.id;src
+  - name: validityStart
+    "@id": "#DiaObjectLast.validityStart"
+    datatype: timestamp
+    nullable: false
+    description: Time when validity of this diaObject starts.
   - name: ra
     "@id": "#DiaObjectLast.ra"
     datatype: double
