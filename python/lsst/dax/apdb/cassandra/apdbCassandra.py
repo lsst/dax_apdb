@@ -720,6 +720,19 @@ class ApdbCassandra(Apdb):
         context = self._context
         config = context.config
 
+        # In ApdbCassandraReplica version 1.2.0 we added a new field to
+        # ApdbUpdateNDiaSourcesRecord class which makes the output of this
+        # method incompatible with pre-1.2.0 database. It may be possible to
+        # strip that field, but it's not worth the effort.
+        if (
+            context.db_versions.replica_version is not None
+            and context.db_versions.replica_version < VersionTuple(1, 2, 0)
+        ):
+            raise RuntimeError(
+                "Database schema is not compatible with the code, "
+                "please upgrade database to ApdbCassandraReplica 1.2.0 or newer"
+            )
+
         source_ids = {source_id.diaSourceId for source_id in idMap}
 
         # Find all DiaSources.
@@ -879,6 +892,19 @@ class ApdbCassandra(Apdb):
 
         context = self._context
         config = context.config
+
+        # In ApdbCassandraReplica version 1.2.0 we added a new field to
+        # ApdbCloseDiaObjectValidityRecord class which makes the output of this
+        # method incompatible with pre-1.2.0 database. It may be possible to
+        # strip that field, but it's not worth the effort.
+        if (
+            context.db_versions.replica_version is not None
+            and context.db_versions.replica_version < VersionTuple(1, 2, 0)
+        ):
+            raise RuntimeError(
+                "Database schema is not compatible with the code, "
+                "please upgrade database to ApdbCassandraReplica 1.2.0 or newer"
+            )
 
         pad_arcsec = 1.0
         partitioned_object_ids = self._group_dia_objects_by_partition(

@@ -83,7 +83,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             },
         )
 
-        record2 = ApdbUpdateRecord.from_json(self.update_time_ns1, 0, record_json)
+        record2 = ApdbUpdateRecord.from_dict(self.update_time_ns1, 0, record_dict)
         self.assertIsInstance(record2, ApdbReassignDiaSourceToSSObjectRecord)
         self.assertEqual(record2, record)
 
@@ -115,7 +115,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             },
         )
 
-        record2 = ApdbUpdateRecord.from_json(self.update_time_ns1, 0, record_json)
+        record2 = ApdbUpdateRecord.from_dict(self.update_time_ns1, 0, record_dict)
         self.assertIsInstance(record2, ApdbReassignDiaSourceToDiaObjectRecord)
         self.assertEqual(record2, record)
 
@@ -149,7 +149,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             },
         )
 
-        record2 = ApdbUpdateRecord.from_json(self.update_time_ns1, 0, record_json)
+        record2 = ApdbUpdateRecord.from_dict(self.update_time_ns1, 0, record_dict)
         self.assertIsInstance(record2, ApdbCloseDiaObjectValidityRecord)
         self.assertEqual(record2, record)
 
@@ -195,7 +195,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             },
         )
 
-        record2 = ApdbUpdateRecord.from_json(self.update_time_ns1, 0, record_json)
+        record2 = ApdbUpdateRecord.from_dict(self.update_time_ns1, 0, record_dict)
         self.assertIsInstance(record2, ApdbUpdateNDiaSourcesRecord)
         self.assertEqual(record2, record)
 
@@ -227,7 +227,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             },
         )
 
-        record2 = ApdbUpdateRecord.from_json(self.update_time_ns1, 0, record_json)
+        record2 = ApdbUpdateRecord.from_dict(self.update_time_ns1, 0, record_dict)
         self.assertIsInstance(record2, ApdbWithdrawDiaSourceRecord)
         self.assertEqual(record2, record)
 
@@ -263,7 +263,7 @@ class ApdbUpdateRecordTestCase(unittest.TestCase):
             },
         )
 
-        record2 = ApdbUpdateRecord.from_json(self.update_time_ns1, 0, record_json)
+        record2 = ApdbUpdateRecord.from_dict(self.update_time_ns1, 0, record_dict)
         self.assertIsInstance(record2, ApdbWithdrawDiaForcedSourceRecord)
         self.assertEqual(record2, record)
 

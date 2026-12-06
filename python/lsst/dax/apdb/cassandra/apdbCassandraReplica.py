@@ -23,16 +23,17 @@ from __future__ import annotations
 
 __all__ = ["ApdbCassandraReplica"]
 
+import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import astropy.time
 import felis.datamodel
 
 from ..apdbReplica import ApdbReplica, ApdbTableData, ReplicaChunk
 from ..apdbSchema import ApdbTables
-from ..apdbUpdateRecord import ApdbUpdateRecord
+from ..apdbUpdateRecord import ApdbCloseDiaObjectValidityRecord, ApdbUpdateNDiaSourcesRecord, ApdbUpdateRecord
 from ..monitor import MonAgent
 from ..schema_model import ExtraDataTypes
 from ..timer import Timer
@@ -53,10 +54,19 @@ _LOG = logging.getLogger(__name__)
 
 _MON = MonAgent(__name__)
 
-VERSION = VersionTuple(1, 1, 1)
+VERSION = VersionTuple(1, 2, 0)
 """Version for the code controlling replication tables. This needs to be
 updated following compatibility rules when schema produced by this code
 changes.
+"""
+
+DIAOBJECT_UPDATE_TYPES = (
+    ApdbUpdateNDiaSourcesRecord.update_type,
+    ApdbCloseDiaObjectValidityRecord.update_type,
+)
+"""Update types for DiaObject. In the previous version (1.1.1) their JSON
+payload did not have validityStartMjdTai field. When reading update records
+created by that version we set validityStartMjdTai to -1.0.
 """
 
 
@@ -354,10 +364,14 @@ class ApdbCassandraReplica(ApdbReplica):
                 for chunk in chunks:
                     result = context.session.execute(statement, [chunk] + subchunks)
                     for row in result:
+                        payload = cast(dict[str, Any], json.loads(row.update_payload))
+                        if payload["update_type"] in DIAOBJECT_UPDATE_TYPES:
+                            # Previous version did not store
+                            # validityStartMjdTai, set it to an invalid value
+                            # if missing.
+                            payload.setdefault("validityStartMjdTai", -1.0)
                         records.append(
-                            ApdbUpdateRecord.from_json(
-                                row.update_time_ns, row.update_order, row.update_payload
-                            )
+                            ApdbUpdateRecord.from_dict(row.update_time_ns, row.update_order, payload)
                         )
                 timer.add_values(row_count=len(records))
 
@@ -369,9 +383,12 @@ class ApdbCassandraReplica(ApdbReplica):
             with self._timer("select_update_record_time", tags={"table": table_name}) as timer:
                 result = context.session.execute(statement, params)
                 for row in result:
-                    records.append(
-                        ApdbUpdateRecord.from_json(row.update_time_ns, row.update_order, row.update_payload)
-                    )
+                    payload = cast(dict[str, Any], json.loads(row.update_payload))
+                    if payload["update_type"] in DIAOBJECT_UPDATE_TYPES:
+                        # Previous version did not store validityStartMjdTai,
+                        # set it to an invalid value if missing.
+                        payload.setdefault("validityStartMjdTai", -1.0)
+                    records.append(ApdbUpdateRecord.from_dict(row.update_time_ns, row.update_order, payload))
                 timer.add_values(row_count=len(records))
 
         records.sort()

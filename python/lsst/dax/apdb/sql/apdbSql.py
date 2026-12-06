@@ -177,7 +177,9 @@ class ApdbSql(Apdb):
 
         # Check that versions are compatible, must be the first thing before
         # reading frozen config.
-        self._db_schema_version = self._versionCheck(self._metadata, self._table_schema.schemaVersion())
+        self._db_schema_version, self._db_replica_version = self._versionCheck(
+            self._metadata, self._table_schema.schemaVersion()
+        )
 
         # Read frozen config from metadata.
         config_json = self._metadata.get(self.metadataConfigKey)
@@ -333,9 +335,11 @@ class ApdbSql(Apdb):
         return url_string
 
     @classmethod
-    def _versionCheck(cls, metadata: ApdbMetadataSql, schema_version: VersionTuple) -> VersionTuple:
+    def _versionCheck(
+        cls, metadata: ApdbMetadataSql, schema_version: VersionTuple
+    ) -> tuple[VersionTuple, VersionTuple | None]:
         """Check schema version compatibility and return the database schema
-        version.
+        version abd database replica versiob
         """
 
         def _get_version(key: str) -> VersionTuple:
@@ -367,6 +371,7 @@ class ApdbSql(Apdb):
         # configuration, but we cannot read frozen configuration until we
         # validate versions. Assume that if the replica version is present
         # then replication is enabled.
+        db_replica_version: VersionTuple | None = None
         if metadata.get(cls.metadataReplicaVersionKey) is not None:
             db_replica_version = _get_version(cls.metadataReplicaVersionKey)
             code_replica_version = ApdbSqlReplica.apdbReplicaImplementationVersion()
@@ -376,7 +381,7 @@ class ApdbSql(Apdb):
                     f"is not compatible with database version {db_replica_version}"
                 )
 
-        return db_schema_version
+        return db_schema_version, db_replica_version
 
     @classmethod
     def apdbImplementationVersion(cls) -> VersionTuple:
@@ -776,6 +781,16 @@ class ApdbSql(Apdb):
     ) -> None:
         # docstring is inherited from a base class
 
+        # In ApdbSqlReplica version 1.1.0 we added a new field to
+        # ApdbUpdateNDiaSourcesRecord class which makes the output of this
+        # method incompatible with pre-1.1.0 database. It may be possible to
+        # strip that field, but it's not worth the effort.
+        if self._db_replica_version is not None and self._db_replica_version < VersionTuple(1, 1, 0):
+            raise RuntimeError(
+                "Database schema is not compatible with the code, "
+                "please upgrade database to ApdbSqlReplica 1.1.0 or newer"
+            )
+
         new_object_ids = set(idMap.values())
         source_ids = {source.diaSourceId for source in idMap}
 
@@ -905,6 +920,16 @@ class ApdbSql(Apdb):
         # docstring is inherited from a base class
         if not objects:
             return 0
+
+        # In ApdbSqlReplica version 1.1.0 we added a new field to
+        # ApdbCloseDiaObjectValidityRecord class which makes the output of this
+        # method incompatible with pre-1.1.0 database. It may be possible to
+        # strip that field, but it's not worth the effort.
+        if self._db_replica_version is not None and self._db_replica_version < VersionTuple(1, 1, 0):
+            raise RuntimeError(
+                "Database schema is not compatible with the code, "
+                "please upgrade database to ApdbSqlReplica 1.1.0 or newer"
+            )
 
         requested_ids = {obj.diaObjectId for obj in objects}
 
