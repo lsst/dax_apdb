@@ -845,9 +845,9 @@ class ApdbSql(Apdb):
                     update_order += 1
 
             # DiaObject tables to update.
-            object_tables = [self._schema.get_table(ApdbTables.DiaObject)]
+            object_tables = [(self._schema.get_table(ApdbTables.DiaObject), True)]
             if self.config.dia_object_index == "last_object_table":
-                object_tables.append(self._schema.get_table(ApdbTables.DiaObjectLast))
+                object_tables.append((self._schema.get_table(ApdbTables.DiaObjectLast), False))
 
             # Things to increment/decrement.
             increments: Counter = Counter()
@@ -857,13 +857,16 @@ class ApdbSql(Apdb):
                 increments.subtract(original_object_ids[source_id.diaSourceId] for source_id in idMap)
 
             if increments:
-                for table in object_tables:
+                for table, constraint_validity_end in object_tables:
                     for diaObjectId, increment in increments.items():
                         update = (
                             table.update()
                             .where(table.columns["diaObjectId"] == diaObjectId)
                             .values(nDiaSources=table.columns["nDiaSources"] + increment)
                         )
+                        if constraint_validity_end:
+                            validity_end_column = self._timestamp_column_name("validityEnd")
+                            update = update.where(table.columns[validity_end_column].is_(None))
                         conn.execute(update)
 
                 # Also send updated values to replica.
@@ -879,9 +882,7 @@ class ApdbSql(Apdb):
                             validity_start = cast(float, get_validity_start(dia_object))
                         else:
                             dt = get_validity_start(dia_object)
-                            validity_start = float(
-                                astropy.time.Time(dt, format="datetime", scale="utc").tai.mjd
-                            )
+                            validity_start = float(astropy.time.Time(dt, format="datetime", scale="tai").mjd)
 
                         update_records.append(
                             ApdbUpdateNDiaSourcesRecord(
