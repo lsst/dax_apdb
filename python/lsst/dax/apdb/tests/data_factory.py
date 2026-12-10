@@ -64,7 +64,7 @@ def _genPointsInRegion(region: Region, count: int) -> Iterator[LonLat]:
 
 
 def makeObjectCatalog(
-    region: Region | LonLat, count: int, *, start_id: int = 1, **kwargs: Any
+    region: Region | LonLat, count: int, *, start_id: int = 1, use_mjd: bool = True, **kwargs: Any
 ) -> pandas.DataFrame:
     """Make a catalog containing a bunch of DiaObjects inside a region.
 
@@ -100,6 +100,14 @@ def makeObjectCatalog(
     decs = numpy.array([lonlat.getLat().asDegrees() for lonlat in points], dtype=numpy.float64)
     nDiaSources = numpy.ones(len(points), dtype=numpy.int32)
     firstDiaSourceMjdTai = numpy.full(len(points), 60000.0, dtype=numpy.float64)
+
+    if use_mjd:
+        kwargs.setdefault("validityStartMjdTai", firstDiaSourceMjdTai)
+    else:
+        at = astropy.time.Time(60000.0, format="mjd", scale="tai")
+        dt = at.datetime.astimezone(tz=datetime.UTC)
+        kwargs.setdefault("validityStart", [dt] * len(points))
+
     data = dict(
         kwargs,
         diaObjectId=ids,

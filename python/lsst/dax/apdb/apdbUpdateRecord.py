@@ -103,6 +103,10 @@ class ApdbUpdateRecord(ABC):
     @classmethod
     def from_json(cls, update_time_ns: int, update_order: int, json_str: str) -> ApdbUpdateRecord:
         json_obj = json.loads(json_str)
+        return cls.from_dict(update_time_ns, update_order, json_obj)
+
+    @classmethod
+    def from_dict(cls, update_time_ns: int, update_order: int, json_obj: dict[str, Any]) -> ApdbUpdateRecord:
         if not isinstance(json_obj, Mapping):
             raise TypeError("String must contain JSON object.")
         kw = dict(json_obj)
@@ -122,7 +126,7 @@ class ApdbUpdateRecord(ABC):
         return json.dumps(data)
 
     @abstractmethod
-    def record_id(self) -> tuple[tuple[str, int], ...]:
+    def record_id(self) -> tuple[tuple[str, int | float], ...]:
         """Return a tuple of (field name, field value) pairs for fields that
         identify the record to which this update applies.
 
@@ -166,7 +170,7 @@ class ApdbReassignDiaSourceToDiaObjectRecord(
 
     apdb_table: ClassVar[ApdbTables] = ApdbTables.DiaSource
 
-    def record_id(self) -> tuple[tuple[str, int], ...]:
+    def record_id(self) -> tuple[tuple[str, int | float], ...]:
         # Docstring inherited from the base class.
         return (("diaSourceId", self.diaSourceId),)
 
@@ -189,7 +193,7 @@ class ApdbReassignDiaSourceToSSObjectRecord(
 
     apdb_table: ClassVar[ApdbTables] = ApdbTables.DiaSource
 
-    def record_id(self) -> tuple[tuple[str, int], ...]:
+    def record_id(self) -> tuple[tuple[str, int | float], ...]:
         # Docstring inherited from the base class.
         return (("diaSourceId", self.diaSourceId),)
 
@@ -210,7 +214,7 @@ class ApdbWithdrawDiaSourceRecord(ApdbUpdateRecord, DiaSourceId, update_type="wi
 
     apdb_table: ClassVar[ApdbTables] = ApdbTables.DiaSource
 
-    def record_id(self) -> tuple[tuple[str, int], ...]:
+    def record_id(self) -> tuple[tuple[str, int | float], ...]:
         # Docstring inherited from the base class.
         return (("diaSourceId", self.diaSourceId),)
 
@@ -230,7 +234,7 @@ class ApdbWithdrawDiaForcedSourceRecord(
 
     apdb_table: ClassVar[ApdbTables] = ApdbTables.DiaForcedSource
 
-    def record_id(self) -> tuple[tuple[str, int], ...]:
+    def record_id(self) -> tuple[tuple[str, int | float], ...]:
         # Docstring inherited from the base class.
         return (
             ("diaObjectId", self.diaObjectId),
@@ -247,6 +251,14 @@ class ApdbWithdrawDiaForcedSourceRecord(
 class ApdbCloseDiaObjectValidityRecord(ApdbUpdateRecord, DiaObjectId, update_type="close_diaobject_validity"):
     """Record representing closing of the validity interval of DIAObject."""
 
+    validityStartMjdTai: float
+    """Validity start of the record being updated.
+
+    The value for this field will be `-1.0` when reading records from an
+    old version of database that did not store this field. The database has to
+    be migrated for this field to have a sensible value.
+    """
+
     validityEndMjdTai: float
     """Time to set validityEnd to."""
 
@@ -257,9 +269,9 @@ class ApdbCloseDiaObjectValidityRecord(ApdbUpdateRecord, DiaObjectId, update_typ
 
     apdb_table: ClassVar[ApdbTables] = ApdbTables.DiaObject
 
-    def record_id(self) -> tuple[tuple[str, int], ...]:
+    def record_id(self) -> tuple[tuple[str, int | float], ...]:
         # Docstring inherited from the base class.
-        return (("diaObjectId", self.diaObjectId),)
+        return (("diaObjectId", self.diaObjectId), ("validityStartMjdTai", self.validityStartMjdTai))
 
     def record_payload(self) -> tuple[tuple[str, Any], ...]:
         # Docstring inherited from the base class.
@@ -276,14 +288,22 @@ class ApdbUpdateNDiaSourcesRecord(ApdbUpdateRecord, DiaObjectId, update_type="up
     DIAObject.
     """
 
+    validityStartMjdTai: float
+    """Validity start of the record being updated.
+
+    The value for this field will be `-1.0` when reading records from an
+    old version of database that did not store this field. The database has to
+    be migrated for this field to have a sensible value.
+    """
+
     nDiaSources: int
     """New value for nDiaSources column for updated record."""
 
     apdb_table: ClassVar[ApdbTables] = ApdbTables.DiaObject
 
-    def record_id(self) -> tuple[tuple[str, int], ...]:
+    def record_id(self) -> tuple[tuple[str, int | float], ...]:
         # Docstring inherited from the base class.
-        return (("diaObjectId", self.diaObjectId),)
+        return (("diaObjectId", self.diaObjectId), ("validityStartMjdTai", self.validityStartMjdTai))
 
     def record_payload(self) -> tuple[tuple[str, Any], ...]:
         # Docstring inherited from the base class.
