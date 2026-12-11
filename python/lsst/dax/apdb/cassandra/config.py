@@ -263,6 +263,14 @@ class ApdbCassandraConfig(ApdbConfig):
         ),
     )
 
+    atomic_store: bool = Field(
+        default=True,
+        description=(
+            "If True then try to execute all updates in a single batch statement. "
+            "If True then try to execute all updates in a single batch statement."
+        ),
+    )
+
     @field_validator("ra_dec_columns")
     @classmethod
     def check_ra_dec(cls, v: Iterable[str]) -> tuple[str, str]:

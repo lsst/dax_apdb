@@ -675,14 +675,26 @@ class ApdbCassandra(Apdb):
                 for visit, detector in df.itertuples(index=False):
                     visit_detector.add((visit, detector))
 
+        # In case we try to do atomic batch insert collect statements into
+        # two lists - one for forced sorces inserts and another for all other
+        # inserts. If the total number of inserts does not exceed batch size
+        # limit then both lists will be inserted in one batch, otherwise we try
+        # to insert non-forced sources and forced sources as two separate
+        # batches.
+        regular_inserts: list[tuple[cassandra.query.Statement, tuple]] = []
+        fsources_inserts: list[tuple[cassandra.query.Statement, tuple]] = []
+
         if visit_detector:
             # Typically there is only one entry, do not bother with
             # concurrency.
             table_name = context.schema.tableName(ExtraTables.ApdbVisitDetector)
             query = Insert(self._keyspace, table_name, ("visit", "detector"))
             stmt = context.stmt_factory(query)
-            for item in visit_detector:
-                context.session.execute(stmt, item, execution_profile="write")
+            if config.atomic_store:
+                regular_inserts += [(stmt, item) for item in visit_detector]
+            else:
+                for item in visit_detector:
+                    context.session.execute(stmt, item, execution_profile="write")
 
         objects = self._fix_input_timestamps(objects)
         if sources is not None:
@@ -693,21 +705,51 @@ class ApdbCassandra(Apdb):
         replica_chunk: ReplicaChunk | None = None
         if context.schema.replication_enabled:
             replica_chunk = ReplicaChunk.make_replica_chunk(visit_time, config.replica_chunk_seconds)
-            self._storeReplicaChunk(replica_chunk)
+            regular_inserts += self._storeReplicaChunk(replica_chunk)
 
         # fill region partition column for DiaObjects
         objects = self._add_apdb_part(objects)
-        self._storeDiaObjects(objects, visit_time, replica_chunk)
+        regular_inserts += self._storeDiaObjects(objects, visit_time, replica_chunk)
 
         if sources is not None and len(sources) > 0:
             # copy apdb_part column from DiaObjects to DiaSources
             sources = self._add_apdb_part(sources)
-            subchunk = self._storeDiaSources(ApdbTables.DiaSource, sources, replica_chunk)
-            self._storeDiaSourcesPartitions(sources, visit_time, replica_chunk, subchunk)
+            subchunk, inserts = self._storeDiaSources(ApdbTables.DiaSource, sources, replica_chunk)
+            regular_inserts += inserts
+            regular_inserts += self._storeDiaSourcesPartitions(sources, visit_time, replica_chunk, subchunk)
 
         if forced_sources is not None and len(forced_sources) > 0:
             forced_sources = self._add_apdb_part(forced_sources)
-            self._storeDiaSources(ApdbTables.DiaForcedSource, forced_sources, replica_chunk)
+            _, inserts = self._storeDiaSources(ApdbTables.DiaForcedSource, forced_sources, replica_chunk)
+            fsources_inserts += inserts
+
+        if regular_inserts or fsources_inserts:
+            assert config.atomic_store, "Can only happen when atomic_store is set"
+
+            all_updates = regular_inserts + fsources_inserts
+            batches = []
+            if len(all_updates) <= config.batch_statement_limit:
+                # Can fit it all in one batch.
+                batch = cassandra.query.BatchStatement()
+                for stmt, params in all_updates:
+                    batch.add(stmt, params)
+                batches.append((batch, None))
+            else:
+                if len(regular_inserts) <= config.batch_statement_limit:
+                    # Non-forced sources can go in one batch.
+                    groups = [regular_inserts, fsources_inserts]
+                else:
+                    # Split everything in batches.
+                    groups = [all_updates]
+                for group in groups:
+                    batch = cassandra.query.BatchStatement()
+                    for stmt, params in chunk_iterable(group, config.batch_statement_limit):
+                        batch.add(stmt, params)
+                    batches.append((batch, None))
+
+            with self._timer("insert_time", tags={"table": "multi-table", "method": "store"}) as timer:
+                execute_concurrent(context.session, batches, execution_profile="write")
+                timer.add_values(row_count=len(all_updates), num_batches=len(batches))
 
     def reassignDiaSourcesToDiaObjects(
         self,
@@ -1420,7 +1462,9 @@ class ApdbCassandra(Apdb):
         _LOG.debug("found %d %ss", catalog.shape[0], table_name.name)
         return catalog
 
-    def _storeReplicaChunk(self, replica_chunk: ReplicaChunk) -> None:
+    def _storeReplicaChunk(
+        self, replica_chunk: ReplicaChunk
+    ) -> list[tuple[cassandra.query.Statement, tuple]]:
         context = self._context
         config = context.config
 
@@ -1441,12 +1485,16 @@ class ApdbCassandra(Apdb):
         query = Insert(self._keyspace, table_name, columns)
         stmt = context.stmt_factory(query)
 
-        context.session.execute(
-            stmt,
-            values,
-            timeout=config.connection_config.write_timeout,
-            execution_profile="write",
-        )
+        if config.atomic_store:
+            return [(stmt, tuple(values))]
+        else:
+            context.session.execute(
+                stmt,
+                values,
+                timeout=config.connection_config.write_timeout,
+                execution_profile="write",
+            )
+            return []
 
     def _queryDiaObjectLastPartitions(self, ids: Iterable[int]) -> Mapping[int, int]:
         """Return existing mapping of diaObjectId to its last partition."""
@@ -1480,13 +1528,14 @@ class ApdbCassandra(Apdb):
 
         return {row[0]: row[1] for row in data.rows()}
 
-    def _deleteMovingObjects(self, objs: pandas.DataFrame) -> None:
+    def _deleteMovingObjects(self, objs: pandas.DataFrame) -> list[tuple[cassandra.query.Statement, tuple]]:
         """Objects in DiaObjectsLast can move from one spatial partition to
         another. For those objects inserting new version does not replace old
         one, so we need to explicitly remove old versions before inserting new
         ones.
         """
         context = self._context
+        config = context.config
 
         # Extract all object IDs.
         new_partitions = dict(zip(objs["diaObjectId"], objs["apdb_part"]))
@@ -1499,6 +1548,7 @@ class ApdbCassandra(Apdb):
                 moved_oids[oid] = (old_part, new_part)
         _LOG.debug("DiaObject IDs that moved to new partition: %s", moved_oids)
 
+        all_updates = []
         if moved_oids:
             # Delete old records from DiaObjectLast.
             table_name = context.schema.tableName(ApdbTables.DiaObjectLast)
@@ -1508,9 +1558,12 @@ class ApdbCassandra(Apdb):
             queries = []
             for oid, (old_part, _) in moved_oids.items():
                 queries.append((statement, (old_part, oid)))
-            with self._timer("delete_object_last", tags={"table": table_name}) as timer:
-                execute_concurrent(context.session, queries, execution_profile="write")
-                timer.add_values(row_count=len(moved_oids))
+            if config.atomic_store:
+                all_updates += queries
+            else:
+                with self._timer("delete_object_last", tags={"table": table_name}) as timer:
+                    execute_concurrent(context.session, queries, execution_profile="write")
+                    timer.add_values(row_count=len(moved_oids))
 
         # Add all new records to the map.
         table_name = context.schema.tableName(ExtraTables.DiaObjectLastToPartition)
@@ -1521,13 +1574,18 @@ class ApdbCassandra(Apdb):
         for oid, new_part in new_partitions.items():
             queries.append((statement, (oid, new_part)))
 
-        with self._timer("update_object_last_partition", tags={"table": table_name}) as timer:
-            execute_concurrent(context.session, queries, execution_profile="write")
-            timer.add_values(row_count=len(queries))
+        if config.atomic_store:
+            all_updates += queries
+        else:
+            with self._timer("update_object_last_partition", tags={"table": table_name}) as timer:
+                execute_concurrent(context.session, queries, execution_profile="write")
+                timer.add_values(row_count=len(queries))
+
+        return all_updates
 
     def _storeDiaObjects(
         self, objs: pandas.DataFrame, visit_time: astropy.time.Time, replica_chunk: ReplicaChunk | None
-    ) -> None:
+    ) -> list[tuple[cassandra.query.Statement, tuple]]:
         """Store catalog of DiaObjects from current visit.
 
         Parameters
@@ -1541,12 +1599,14 @@ class ApdbCassandra(Apdb):
         """
         if len(objs) == 0:
             _LOG.debug("No objects to write to database.")
-            return
+            return []
 
         context = self._context
         config = context.config
 
-        self._deleteMovingObjects(objs)
+        updates: list[tuple[cassandra.query.Statement, tuple]] = []
+
+        updates += self._deleteMovingObjects(objs)
 
         validity_start_column = self._timestamp_column_name("validityStart")
         timestamp = self._timestamp_column_value(visit_time)
@@ -1556,7 +1616,7 @@ class ApdbCassandra(Apdb):
         if context.schema.check_column(ApdbTables.DiaObjectLast, validity_start_column):
             extra_columns[validity_start_column] = timestamp
 
-        self._storeObjectsPandas(objs, ApdbTables.DiaObjectLast, extra_columns=extra_columns)
+        updates += self._storeObjectsPandas(objs, ApdbTables.DiaObjectLast, extra_columns=extra_columns)
 
         extra_columns[validity_start_column] = timestamp
         visit_time_part = context.partitioner.time_partition(visit_time)
@@ -1570,7 +1630,7 @@ class ApdbCassandra(Apdb):
         # Only store DiaObects if not doing replication or explicitly
         # configured to always store them.
         if replica_chunk is None or not config.replica_skips_diaobjects:
-            self._storeObjectsPandas(
+            updates += self._storeObjectsPandas(
                 objs, ApdbTables.DiaObject, extra_columns=extra_columns, time_part=time_part
             )
 
@@ -1583,7 +1643,7 @@ class ApdbCassandra(Apdb):
                 # that different clients could wrtite to different partitions.
                 # This makes it not exactly reproducible.
                 extra_columns["apdb_replica_subchunk"] = random.randrange(config.replica_sub_chunk_count)
-            self._storeObjectsPandas(objs, table, extra_columns=extra_columns)
+            updates += self._storeObjectsPandas(objs, table, extra_columns=extra_columns)
 
         # Store copy of the records in dedup table.
         if context.has_dedup_table:
@@ -1592,14 +1652,16 @@ class ApdbCassandra(Apdb):
                 "dedup_part": random.randrange(config.partitioning.num_part_dedup),
                 validity_start_column: timestamp,
             }
-            self._storeObjectsPandas(objs, table, extra_columns=extra_columns)
+            updates += self._storeObjectsPandas(objs, table, extra_columns=extra_columns)
+
+        return updates
 
     def _storeDiaSources(
         self,
         table_name: ApdbTables,
         sources: pandas.DataFrame,
         replica_chunk: ReplicaChunk | None,
-    ) -> int | None:
+    ) -> tuple[int | None, list[tuple[cassandra.query.Statement, tuple]]]:
         """Store catalog of DIASources or DIAForcedSources from current visit.
 
         Parameters
@@ -1622,6 +1684,8 @@ class ApdbCassandra(Apdb):
         context = self._context
         config = context.config
 
+        updates: list[tuple[cassandra.query.Statement, tuple]] = []
+
         # Time partitioning has to be based on midpointMjdTai, not visit_time
         # as visit_time is not really a visit time.
         tp_sources = sources.copy(deep=False)
@@ -1630,19 +1694,19 @@ class ApdbCassandra(Apdb):
             self._check_time_partitions(tp_sources["apdb_time_part"], time_partitions_range)
         extra_columns: dict[str, Any] = {}
         if not config.partitioning.time_partition_tables:
-            self._storeObjectsPandas(tp_sources, table_name)
+            updates += self._storeObjectsPandas(tp_sources, table_name)
         else:
             # Group by time partition
             partitions = set(tp_sources["apdb_time_part"])
             if len(partitions) == 1:
                 # Single partition - just save the whole thing.
                 time_part = partitions.pop()
-                self._storeObjectsPandas(sources, table_name, time_part=time_part)
+                updates += self._storeObjectsPandas(sources, table_name, time_part=time_part)
             else:
                 # group by time partition.
                 for time_part, sub_frame in tp_sources.groupby(by="apdb_time_part"):
                     sub_frame = sub_frame.drop(columns="apdb_time_part")
-                    self._storeObjectsPandas(sub_frame, table_name, time_part=time_part)
+                    updates += self._storeObjectsPandas(sub_frame, table_name, time_part=time_part)
 
         subchunk: int | None = None
         if replica_chunk is not None:
@@ -1659,9 +1723,9 @@ class ApdbCassandra(Apdb):
                     extra_table = ExtraTables.DiaSourceChunks
                 else:
                     extra_table = ExtraTables.DiaForcedSourceChunks
-            self._storeObjectsPandas(sources, extra_table, extra_columns=extra_columns)
+            updates += self._storeObjectsPandas(sources, extra_table, extra_columns=extra_columns)
 
-        return subchunk
+        return subchunk, updates
 
     def _check_time_partitions(
         self, partitions: Iterable[int], time_partitions_range: ApdbCassandraTimePartitionRange
@@ -1697,7 +1761,7 @@ class ApdbCassandra(Apdb):
         visit_time: astropy.time.Time,
         replica_chunk: ReplicaChunk | None,
         subchunk: int | None,
-    ) -> None:
+    ) -> list[tuple[cassandra.query.Statement, tuple]]:
         """Store mapping of diaSourceId to its partitioning values.
 
         Parameters
@@ -1722,7 +1786,7 @@ class ApdbCassandra(Apdb):
         if context.has_chunk_sub_partitions:
             extra_columns["apdb_replica_subchunk"] = subchunk
 
-        self._storeObjectsPandas(
+        return self._storeObjectsPandas(
             id_map, ExtraTables.DiaSourceToPartition, extra_columns=extra_columns, time_part=None
         )
 
@@ -1732,7 +1796,7 @@ class ApdbCassandra(Apdb):
         table_name: ApdbTables | ExtraTables,
         extra_columns: Mapping | None = None,
         time_part: int | None = None,
-    ) -> None:
+    ) -> list[tuple[cassandra.query.Statement, tuple]]:
         """Store generic objects.
 
         Takes Pandas catalog and stores a bunch of records in a table.
@@ -1758,6 +1822,7 @@ class ApdbCassandra(Apdb):
         in a catalog or ``extra_columns``.
         """
         context = self._context
+        config = context.config
 
         # use extra columns if specified
         if extra_columns is None:
@@ -1781,60 +1846,66 @@ class ApdbCassandra(Apdb):
 
         batch_size = self._batch_size(table_name)
 
-        with self._timer("insert_build_time", tags={"table": table_name.name}):
-            # Multi-partition batches are problematic in general, so we want to
-            # group records in a batch by their partition key.
-            values_by_key: dict[tuple, list[list]] = defaultdict(list)
-            for rec in records.itertuples(index=False):
-                values = []
-                partitioning_values: dict[str, Any] = {}
-                for field in df_fields:
-                    if field not in column_map:
-                        continue
-                    value = getattr(rec, field)
-                    if column_map[field].datatype is felis.datamodel.DataType.timestamp:
-                        if isinstance(value, pandas.Timestamp):
-                            value = value.to_pydatetime()
-                        elif value is pandas.NaT:
-                            value = None
-                        else:
-                            # Assume it's seconds since epoch, Cassandra
-                            # datetime is in milliseconds
-                            value = int(value * 1000)
-                    value = literal(value)
-                    values.append(UNSET_VALUE if value is None else value)
-                    if field in partition_columns:
-                        partitioning_values[field] = value
-                for field in extra_fields:
-                    value = literal(extra_columns[field])
-                    values.append(UNSET_VALUE if value is None else value)
-                    if field in partition_columns:
-                        partitioning_values[field] = value
+        # Multi-partition batches are problematic in general, so we want to
+        # group records in a batch by their partition key.
+        values_by_key: dict[tuple, list[list]] = defaultdict(list)
+        for rec in records.itertuples(index=False):
+            values = []
+            partitioning_values: dict[str, Any] = {}
+            for field in df_fields:
+                if field not in column_map:
+                    continue
+                value = getattr(rec, field)
+                if column_map[field].datatype is felis.datamodel.DataType.timestamp:
+                    if isinstance(value, pandas.Timestamp):
+                        value = value.to_pydatetime()
+                    elif value is pandas.NaT:
+                        value = None
+                    else:
+                        # Assume it's seconds since epoch, Cassandra
+                        # datetime is in milliseconds
+                        value = int(value * 1000)
+                value = literal(value)
+                values.append(UNSET_VALUE if value is None else value)
+                if field in partition_columns:
+                    partitioning_values[field] = value
+            for field in extra_fields:
+                value = literal(extra_columns[field])
+                values.append(UNSET_VALUE if value is None else value)
+                if field in partition_columns:
+                    partitioning_values[field] = value
 
-                key = tuple(partitioning_values[field] for field in partition_columns)
-                values_by_key[key].append(values)
+            key = tuple(partitioning_values[field] for field in partition_columns)
+            values_by_key[key].append(values)
 
-            table = context.schema.tableName(table_name, time_part)
+        table = context.schema.tableName(table_name, time_part)
 
-            query = Insert(self._keyspace, table, fields)
-            statement = context.stmt_factory(query, prepare=True)
-            # Cassandra has 64k limit on batch size, normally that should be
-            # enough but some tests generate too many forced sources.
+        query = Insert(self._keyspace, table, fields)
+        statement = context.stmt_factory(query, prepare=True)
+        # Cassandra has 64k limit on batch size, normally that should be
+        # enough but some tests generate too many forced sources.
+        if config.atomic_store:
             queries = []
+            for key_values in values_by_key.values():
+                queries += [(statement, tuple(values)) for values in key_values]
+            return queries
+        else:
+            batches = []
             for key_values in values_by_key.values():
                 for values_chunk in chunk_iterable(key_values, batch_size):
                     batch = cassandra.query.BatchStatement()
                     for row_values in values_chunk:
                         batch.add(statement, row_values)
-                    queries.append((batch, None))
+                    batches.append((batch, None))
                     assert batch.routing_key is not None and batch.keyspace is not None
 
-        _LOG.debug("%s: will store %d records", context.schema.tableName(table_name), records.shape[0])
-        with self._timer(
-            "insert_time", tags={"table": table_name.name, "method": "_storeObjectsPandas"}
-        ) as timer:
-            execute_concurrent(context.session, queries, execution_profile="write")
-            timer.add_values(row_count=len(records), num_batches=len(queries))
+            _LOG.debug("%s: will store %d records", context.schema.tableName(table_name), records.shape[0])
+            with self._timer(
+                "insert_time", tags={"table": table_name.name, "method": "_storeObjectsPandas"}
+            ) as timer:
+                execute_concurrent(context.session, batches, execution_profile="write")
+                timer.add_values(row_count=len(records), num_batches=len(batches))
+            return []
 
     def _storeUpdateRecords(
         self, records: Iterable[ApdbUpdateRecord], chunk: ReplicaChunk, *, store_chunk: bool = False
@@ -1861,8 +1932,9 @@ class ApdbCassandra(Apdb):
         if not context.schema.replication_enabled:
             raise TypeError("Replication is not enabled for this APDB instance.")
 
+        chunk_inserts = []
         if store_chunk:
-            self._storeReplicaChunk(chunk)
+            chunk_inserts = self._storeReplicaChunk(chunk)
 
         apdb_replica_chunk = chunk.id
         # Do not use unique_if from ReplicaChunk as it could be reused in
@@ -1896,7 +1968,7 @@ class ApdbCassandra(Apdb):
         table_name = context.schema.tableName(ExtraTables.ApdbUpdateRecordChunks)
         query = Insert(self._keyspace, table_name, columns)
         stmt = context.stmt_factory(query)
-        queries = [(stmt, row) for row in rows]
+        queries = chunk_inserts + [(stmt, tuple(row)) for row in rows]
 
         with self._timer("store_update_record", tags={"table": table_name}) as timer:
             execute_concurrent(context.session, queries, execution_profile="write")
