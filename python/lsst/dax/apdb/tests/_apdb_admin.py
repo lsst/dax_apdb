@@ -27,7 +27,9 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from .. import ApdbConfig
-from .utils import TestCaseMixin
+from .utils import TestCaseMixin, setup_logging
+
+setup_logging()
 
 
 class ApdbAdminTest(TestCaseMixin, ABC):

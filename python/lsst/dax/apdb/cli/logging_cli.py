@@ -58,6 +58,7 @@ class LoggingCli:
             "cassandra.cluster": logging.WARNING,
             "botocore": logging.WARNING,
             "felis": logging.INFO,  # felis is chatty too at debug level
+            "pudb": logging.ERROR,  # pudb has some nasty logging
         }
         for level_str in args.log_level:
             for spec in level_str.split(","):
