@@ -17,19 +17,24 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
 
-    services:
-      # Run cassandra from a docker image.
-      cassandra:
-        image: cassandra:4.1
-        ports:
-          - 9042:9042
-        options: --health-cmd "cqlsh --debug" --health-interval 10s --health-retries 12
-
     steps:
       - uses: actions/checkout@v7
         with:
           # Need to clone everything for the git tags.
           fetch-depth: 0
+
+      - name: Build Cassandra image
+        shell: bash -l {0}
+        run: docker build .github/workflows --build-arg CASSANDRA_VERSION=4.1 -t cassandra-test:latest
+
+      - name: Start Cassandra service
+        shell: bash -l {0}
+        run: |
+          docker run -d --name cassandra-test \
+            --health-cmd "cqlsh --debug" \
+            --health-start-interval 10s --health-start-period 5s --health-retries 12 \
+            -p 9042:9042 \
+            cassandra-test:latest
 
       - uses: conda-incubator/setup-miniconda@v4
         with:
@@ -85,6 +90,10 @@ jobs:
             --cov=lsst.dax.apdb --cov=tests --cov-report=xml --cov-report=term --cov-branch --cov-append \
             --junitxml=junit.xml -o junit_family=legacy \
             tests/test_apdbCassandra.py tests/test_apdbCassandraAdmin.py
+
+      - name: Stop Cassandra
+        shell: bash -l {0}
+        run: docker stop cassandra-test
 
       - name: Upload coverage to codecov
         uses: codecov/codecov-action@v7

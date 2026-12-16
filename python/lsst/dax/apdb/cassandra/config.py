@@ -255,12 +255,17 @@ class ApdbCassandraConfig(ApdbConfig):
     )
 
     batch_size_limit: int = Field(
-        default=1_000_000,
+        default=5_000_000,
         description=(
             "Limit on a size of BatchStatement in bytes. Batch size is estimated approximately. "
             "Set to 0 or negative to disable this limit. "
             "Server-side batch size warning threshold needs to be set to at least this value."
         ),
+    )
+
+    atomic_updates: bool = Field(
+        default=True,
+        description="If True then try to execute all updates in a single batch statement.",
     )
 
     @field_validator("ra_dec_columns")

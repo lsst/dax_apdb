@@ -35,7 +35,7 @@ import logging
 import warnings
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal, overload
 from uuid import UUID
 
 import felis.datamodel
@@ -196,6 +196,15 @@ class StatementFactory:
         self._session = session
         self._prepared_cache = cache
 
+    @overload
+    def __call__(self, query: Query, prepare: Literal[False]) -> SimpleStatement: ...
+
+    @overload
+    def __call__(self, query: Query, prepare: Literal[True]) -> PreparedStatement: ...
+
+    @overload
+    def __call__(self, query: Query, prepare: bool = False) -> PreparedStatement | SimpleStatement: ...
+
     def __call__(self, query: Query, prepare: bool = False) -> PreparedStatement | SimpleStatement:
         """Generate Cassandra statement from Query.
 
@@ -217,6 +226,17 @@ class StatementFactory:
         else:
             stmt = SimpleStatement(query.render("%s"))
         return stmt
+
+    @overload
+    def with_params(self, query: Query, prepare: Literal[False]) -> tuple[SimpleStatement, tuple]: ...
+
+    @overload
+    def with_params(self, query: Query, prepare: Literal[True]) -> tuple[PreparedStatement, tuple]: ...
+
+    @overload
+    def with_params(
+        self, query: Query, prepare: bool = False
+    ) -> tuple[PreparedStatement | SimpleStatement, tuple]: ...
 
     def with_params(
         self, query: Query, prepare: bool = False

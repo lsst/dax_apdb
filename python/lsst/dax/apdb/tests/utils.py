@@ -21,13 +21,17 @@
 
 from __future__ import annotations
 
-__all__ = ["TestCaseMixin", "modified_environment"]
+__all__ = ["TestCaseMixin", "modified_environment", "setup_logging"]
 
+import argparse
 import contextlib
+import functools
 import os
 import unittest
-from collections.abc import Iterator
+from collections.abc import Generator
 from typing import TYPE_CHECKING
+
+from ..cli.logging_cli import LoggingCli
 
 if TYPE_CHECKING:
 
@@ -40,9 +44,19 @@ else:
         """Do-nothing definition of mixin base class for regular execution."""
 
 
+@functools.cache
+def setup_logging() -> None:
+    """Enable debug logging if DAX_APDB_TESTS_LOG_LEVEL envvar is set."""
+    # Reuse implementation of logging config from CLI.
+    log_config = os.environ.get("DAX_APDB_TESTS_LOG_LEVEL")
+    if log_config:
+        logcli = LoggingCli(argparse.ArgumentParser())
+        logcli.process_args(argparse.Namespace(log_level=log_config.split(",")))
+
+
 # Stolen from daf_butler
 @contextlib.contextmanager
-def modified_environment(**environ: str) -> Iterator[None]:
+def modified_environment(**environ: str) -> Generator[None]:
     """Temporarily set environment variables.
 
     Parameters
