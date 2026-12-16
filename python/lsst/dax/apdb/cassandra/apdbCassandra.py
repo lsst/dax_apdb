@@ -30,7 +30,7 @@ import random
 import uuid
 import warnings
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Set
+from collections.abc import Iterable, Iterator, Mapping, Set
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, cast
 
@@ -101,6 +101,32 @@ VERSION = VersionTuple(1, 3, 0)
 updated following compatibility rules when schema produced by this code
 changes.
 """
+
+
+class _BoundStatement:
+    """Wrapper for Cassandra statement with associated parameters."""
+
+    statement: cassandra.query.BoundStatement
+
+    def __init__(self, statement: cassandra.query.PreparedStatement, parameters: tuple | None = None):
+        self.statement = statement.bind(parameters)
+
+    @property
+    def size(self) -> int:
+        """Return an estimate of the statement size in bytes."""
+        # The purpose of this method is to limit Batch size to a pre-configured
+        # size. Cassandra wire protocol for prepared queries (and batches) only
+        # sends column values with an additional 4 bytes per value specifying
+        # size. Value is not included for NULL or NOT_SET values, but the size
+        # is always there. There is additional small per-query overhead, which
+        # we ignore.
+
+        # statement.values are bytes.
+        size = sum(4 if val in (None, UNSET_VALUE) else (4 + len(val)) for val in self.statement.values)
+        # Add small overhead for other fields.
+        size += 16
+
+        return size
 
 
 class ApdbCassandra(Apdb):
@@ -681,17 +707,17 @@ class ApdbCassandra(Apdb):
         # limit then both lists will be inserted in one batch, otherwise we try
         # to insert non-forced sources and forced sources as two separate
         # batches.
-        regular_inserts: list[tuple[cassandra.query.Statement, tuple]] = []
-        fsources_inserts: list[tuple[cassandra.query.Statement, tuple]] = []
+        regular_inserts: list[_BoundStatement] = []
+        fsources_inserts: list[_BoundStatement] = []
 
         if visit_detector:
             # Typically there is only one entry, do not bother with
             # concurrency.
             table_name = context.schema.tableName(ExtraTables.ApdbVisitDetector)
             query = Insert(self._keyspace, table_name, ("visit", "detector"))
-            stmt = context.stmt_factory(query)
+            stmt = context.stmt_factory(query, prepare=True)
             if config.atomic_updates:
-                regular_inserts += [(stmt, item) for item in visit_detector]
+                regular_inserts += [_BoundStatement(stmt, item) for item in visit_detector]
             else:
                 for item in visit_detector:
                     context.session.execute(stmt, item, execution_profile="write")
@@ -705,7 +731,7 @@ class ApdbCassandra(Apdb):
         replica_chunk: ReplicaChunk | None = None
         if context.schema.replication_enabled:
             replica_chunk = ReplicaChunk.make_replica_chunk(visit_time, config.replica_chunk_seconds)
-            regular_inserts += self._storeReplicaChunk(replica_chunk)
+            regular_inserts += [_BoundStatement(*item) for item in self._storeReplicaChunk(replica_chunk)]
 
         # fill region partition column for DiaObjects
         objects = self._add_apdb_part(objects)
@@ -726,30 +752,23 @@ class ApdbCassandra(Apdb):
         if regular_inserts or fsources_inserts:
             assert config.atomic_updates, "Can only happen when atomic_updates is set"
 
-            all_updates = regular_inserts + fsources_inserts
             batches = []
-            if len(all_updates) <= config.batch_statement_limit:
-                # Can fit it all in one batch.
-                batch = cassandra.query.BatchStatement()
-                for stmt, params in all_updates:
-                    batch.add(stmt, params)
+            max_batch_size = 0
+            sum_size = 0
+            for batch, batch_size in self._make_batches(regular_inserts, fsources_inserts):
+                max_batch_size = max(max_batch_size, batch_size)
+                sum_size += batch_size
                 batches.append((batch, None))
-            else:
-                if len(regular_inserts) <= config.batch_statement_limit:
-                    # Non-forced sources can go in one batch.
-                    groups = [regular_inserts, fsources_inserts]
-                else:
-                    # Split everything in batches.
-                    groups = [all_updates]
-                for group in groups:
-                    batch = cassandra.query.BatchStatement()
-                    for stmt, params in chunk_iterable(group, config.batch_statement_limit):
-                        batch.add(stmt, params)
-                    batches.append((batch, None))
 
             with self._timer("insert_time", tags={"table": "multi-table", "method": "store"}) as timer:
                 execute_concurrent(context.session, batches, execution_profile="write")
-                timer.add_values(row_count=len(all_updates), num_batches=len(batches))
+                row_count = len(regular_inserts) + len(fsources_inserts)
+                timer.add_values(
+                    row_count=row_count,
+                    num_batches=len(batches),
+                    max_batch_size=max_batch_size,
+                    sum_size=sum_size,
+                )
 
     def reassignDiaSourcesToDiaObjects(
         self,
@@ -1483,7 +1502,7 @@ class ApdbCassandra(Apdb):
             values.append(True)
 
         query = Insert(self._keyspace, table_name, columns)
-        stmt = context.stmt_factory(query)
+        stmt = context.stmt_factory(query, prepare=True)
 
         if config.atomic_updates:
             return [(stmt, tuple(values))]
@@ -1528,7 +1547,7 @@ class ApdbCassandra(Apdb):
 
         return {row[0]: row[1] for row in data.rows()}
 
-    def _deleteMovingObjects(self, objs: pandas.DataFrame) -> list[tuple[cassandra.query.Statement, tuple]]:
+    def _deleteMovingObjects(self, objs: pandas.DataFrame) -> list[_BoundStatement]:
         """Objects in DiaObjectsLast can move from one spatial partition to
         another. For those objects inserting new version does not replace old
         one, so we need to explicitly remove old versions before inserting new
@@ -1581,11 +1600,11 @@ class ApdbCassandra(Apdb):
                 execute_concurrent(context.session, queries, execution_profile="write")
                 timer.add_values(row_count=len(queries))
 
-        return all_updates
+        return [_BoundStatement(*item) for item in all_updates]
 
     def _storeDiaObjects(
         self, objs: pandas.DataFrame, visit_time: astropy.time.Time, replica_chunk: ReplicaChunk | None
-    ) -> list[tuple[cassandra.query.Statement, tuple]]:
+    ) -> list[_BoundStatement]:
         """Store catalog of DiaObjects from current visit.
 
         Parameters
@@ -1596,6 +1615,12 @@ class ApdbCassandra(Apdb):
             Time of the current visit.
         replica_chunk : `ReplicaChunk` or `None`
             Replica chunk identifier if replication is configured.
+
+        Returns
+        -------
+        statements
+            List of statements, empty list returned when
+            ``config.atomic_updates`` is `False`.
         """
         if len(objs) == 0:
             _LOG.debug("No objects to write to database.")
@@ -1604,7 +1629,7 @@ class ApdbCassandra(Apdb):
         context = self._context
         config = context.config
 
-        updates: list[tuple[cassandra.query.Statement, tuple]] = []
+        updates: list[_BoundStatement] = []
 
         updates += self._deleteMovingObjects(objs)
 
@@ -1661,7 +1686,7 @@ class ApdbCassandra(Apdb):
         table_name: ApdbTables,
         sources: pandas.DataFrame,
         replica_chunk: ReplicaChunk | None,
-    ) -> tuple[int | None, list[tuple[cassandra.query.Statement, tuple]]]:
+    ) -> tuple[int | None, list[_BoundStatement]]:
         """Store catalog of DIASources or DIAForcedSources from current visit.
 
         Parameters
@@ -1680,11 +1705,14 @@ class ApdbCassandra(Apdb):
         subchunk : `int` or `None`
             Subchunk number for resulting replica data, `None` if relication is
             not enabled ot subchunking is not enabled.
+        statements
+            List of statements, empty list returned when
+            ``config.atomic_updates`` is `False`.
         """
         context = self._context
         config = context.config
 
-        updates: list[tuple[cassandra.query.Statement, tuple]] = []
+        updates: list[_BoundStatement] = []
 
         # Time partitioning has to be based on midpointMjdTai, not visit_time
         # as visit_time is not really a visit time.
@@ -1761,7 +1789,7 @@ class ApdbCassandra(Apdb):
         visit_time: astropy.time.Time,
         replica_chunk: ReplicaChunk | None,
         subchunk: int | None,
-    ) -> list[tuple[cassandra.query.Statement, tuple]]:
+    ) -> list[_BoundStatement]:
         """Store mapping of diaSourceId to its partitioning values.
 
         Parameters
@@ -1775,6 +1803,12 @@ class ApdbCassandra(Apdb):
         subchunk : `int` or `None`
             Replication sub-chunk, or `None` when replication is disabled or
             sub-chunking is not used.
+
+        Returns
+        -------
+        statements
+            List of statements, empty list returned when
+            ``config.atomic_updates`` is `False`.
         """
         context = self._context
 
@@ -1796,7 +1830,7 @@ class ApdbCassandra(Apdb):
         table_name: ApdbTables | ExtraTables,
         extra_columns: Mapping | None = None,
         time_part: int | None = None,
-    ) -> list[tuple[cassandra.query.Statement, tuple]]:
+    ) -> list[_BoundStatement]:
         """Store generic objects.
 
         Takes Pandas catalog and stores a bunch of records in a table.
@@ -1813,6 +1847,12 @@ class ApdbCassandra(Apdb):
             columns exist there.
         time_part : `int`, optional
             If not `None` then insert into a per-partition table.
+
+        Returns
+        -------
+        statements
+            List of statements, empty list returned when
+            ``config.atomic_updates`` is `False`.
 
         Notes
         -----
@@ -1887,16 +1927,21 @@ class ApdbCassandra(Apdb):
         if config.atomic_updates:
             queries = []
             for key_values in values_by_key.values():
-                queries += [(statement, tuple(values)) for values in key_values]
+                queries += [_BoundStatement(statement, tuple(values)) for values in key_values]
             return queries
         else:
             batches = []
+            batch_sizes = []
             for key_values in values_by_key.values():
                 for values_chunk in chunk_iterable(key_values, batch_size):
                     batch = cassandra.query.BatchStatement()
+                    batch_size = 0
                     for row_values in values_chunk:
-                        batch.add(statement, row_values)
+                        bound_stmt = _BoundStatement(statement, row_values)
+                        batch.add(bound_stmt.statement)
+                        batch_size += bound_stmt.size
                     batches.append((batch, None))
+                    batch_sizes.append(batch_size)
                     assert batch.routing_key is not None and batch.keyspace is not None
 
             _LOG.debug("%s: will store %d records", context.schema.tableName(table_name), records.shape[0])
@@ -1904,7 +1949,12 @@ class ApdbCassandra(Apdb):
                 "insert_time", tags={"table": table_name.name, "method": "_storeObjectsPandas"}
             ) as timer:
                 execute_concurrent(context.session, batches, execution_profile="write")
-                timer.add_values(row_count=len(records), num_batches=len(batches))
+                timer.add_values(
+                    row_count=len(records),
+                    num_batches=len(batches),
+                    max_batch_size=max(batch_sizes),
+                    sum_size=sum(batch_sizes),
+                )
             return []
 
     def _storeUpdateRecords(
@@ -2055,14 +2105,73 @@ class ApdbCassandra(Apdb):
             # The purpose of this limit is to try not to exceed batch size
             # threshold which is set on server side. Cassandra wire protocol
             # for prepared queries (and batches) only sends column values with
-            # with an additional 4 bytes per value specifying size. Value is
-            # not included for NULL or NOT_SET values, but the size is always
+            # an additional 4 bytes per value specifying size. Value is not
+            # included for NULL or NOT_SET values, but the size is always
             # there. There is additional small per-query overhead, which we
             # ignore.
             row_size = context.schema.table_row_size(table)
             row_size += 4 * len(context.schema.getColumnMap(table))
             batch_size = min(batch_size, (config.batch_size_limit // row_size) + 1)
         return batch_size
+
+    def _make_batches(
+        self, regular_updates: list[_BoundStatement], fsources_updates: list[_BoundStatement]
+    ) -> Iterator[tuple[cassandra.query.BatchStatement, int]]:
+        """Make batch stetement out of the lists of bound statement, taking
+        into account limits on batch size.
+        """
+        context = self._context
+        config = context.config
+
+        # Cassandra limit on number of statements in a batch is 64k.
+        count_limit = 65_535
+        if 0 < config.batch_statement_limit < count_limit:
+            count_limit = config.batch_statement_limit
+
+        def _statement_chunks(
+            statements: list[_BoundStatement],
+        ) -> Iterator[tuple[list[_BoundStatement], int]]:
+            stmts: list[_BoundStatement] = []
+            current_size = 0
+            for stmt in statements:
+                stmt_size = stmt.size
+                if current_size + stmt_size > config.batch_size_limit or len(stmts) >= count_limit:
+                    assert stmts, "expect one or more statements here"
+                    yield stmts, current_size
+                    stmts = []
+                    current_size = 0
+
+                stmts.append(stmt)
+                current_size += stmt_size
+
+            if stmts:
+                yield stmts, current_size
+
+        regular_batches = list(_statement_chunks(regular_updates))
+        fsources_batches = list(_statement_chunks(fsources_updates))
+
+        # See if then can go into a single batch.
+        if (
+            len(regular_batches) == 1
+            and len(fsources_batches) == 1
+            and len(regular_batches[0][0]) + len(fsources_batches[0][0]) <= count_limit
+            and regular_batches[0][1] + fsources_batches[0][1] < config.batch_size_limit
+        ):
+            # Merge into one list.
+            statements_list = [
+                (
+                    regular_batches[0][0] + fsources_batches[0][0],
+                    regular_batches[0][1] + fsources_batches[0][1],
+                )
+            ]
+        else:
+            statements_list = regular_batches + fsources_batches
+
+        for statements, batch_size in statements_list:
+            batch = cassandra.query.BatchStatement()
+            for stmt in statements:
+                batch.add(stmt.statement)
+            yield batch, batch_size
 
     def _group_dia_objects_by_partition(
         self, partitioner: Partitioner, objects: list[DiaObjectId], pad_arcsec: float
