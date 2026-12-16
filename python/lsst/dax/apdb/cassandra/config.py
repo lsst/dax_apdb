@@ -255,7 +255,7 @@ class ApdbCassandraConfig(ApdbConfig):
     )
 
     batch_size_limit: int = Field(
-        default=1_000_000,
+        default=5_000_000,
         description=(
             "Limit on a size of BatchStatement in bytes. Batch size is estimated approximately. "
             "Set to 0 or negative to disable this limit. "
