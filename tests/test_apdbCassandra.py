@@ -151,6 +151,16 @@ class ApdbCassandraTestCaseReplica(ApdbCassandraTestCase):
     meta_row_count = 4
 
 
+class ApdbCassandraTestCaseReplicaNonAtomic(ApdbCassandraTestCaseReplica):
+    """A test case  with non-atomic updates."""
+
+    def make_instance(self, **kwargs: Any) -> ApdbConfig:
+        config = super().make_instance(**kwargs)
+        assert isinstance(config, ApdbCassandraConfig)
+        config.atomic_updates = False
+        return config
+
+
 class ApdbCassandraTestCaseDatetimeReplica(ApdbCassandraTestCaseReplica):
     """A test case with datetime timestamps."""
 
