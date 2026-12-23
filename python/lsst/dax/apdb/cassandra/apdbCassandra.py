@@ -96,7 +96,7 @@ _LOG = logging.getLogger(__name__)
 
 _MON = MonAgent(__name__)
 
-VERSION = VersionTuple(1, 3, 0)
+VERSION = VersionTuple(1, 4, 0)
 """Version for the code controlling non-replication tables. This needs to be
 updated following compatibility rules when schema produced by this code
 changes.
@@ -742,7 +742,6 @@ class ApdbCassandra(Apdb):
             sources = self._add_apdb_part(sources)
             subchunk, inserts = self._storeDiaSources(ApdbTables.DiaSource, sources, replica_chunk)
             regular_inserts += inserts
-            regular_inserts += self._storeDiaSourcesPartitions(sources, visit_time, replica_chunk, subchunk)
 
         if forced_sources is not None and len(forced_sources) > 0:
             forced_sources = self._add_apdb_part(forced_sources)
@@ -1110,89 +1109,6 @@ class ApdbCassandra(Apdb):
         data = {"dedup_time_iso_tai": dedup_time.tai.to_value("iso")}
         data_json = json.dumps(data)
         context.metadata.set(context.metadataDedupKey, data_json, force=True)
-
-    def reassignDiaSources(self, idMap: Mapping[int, int]) -> None:
-        # docstring is inherited from a base class
-        context = self._context
-        config = context.config
-
-        now = self._current_time()
-        reassign_time_column = self._timestamp_column_name("ssObjectReassocTime")
-        reassignTime = self._timestamp_column_value(now)
-
-        # To update a record we need to know its exact primary key (including
-        # partition key) so we start by querying for diaSourceId to find the
-        # primary keys.
-
-        table_name = context.schema.tableName(ExtraTables.DiaSourceToPartition)
-        # split it into 1k IDs per query
-        selects: list[tuple] = []
-        columns = ["diaSourceId", "apdb_part", "apdb_time_part", "apdb_replica_chunk"]
-        query = Select(self._keyspace, table_name, columns)
-        for ids in chunk_iterable(idMap.keys(), 1_000):
-            full_query = query.where(C("diaSourceId").in_(ids))
-            selects.append(context.stmt_factory.with_params(full_query, prepare=False))
-
-        # No need for DataFrame here, read data as tuples.
-        result = cast(
-            list[tuple[int, int, int, int | None]],
-            select_concurrent(
-                context.session, selects, "read_tuples", config.connection_config.read_concurrency
-            ),
-        )
-
-        # Make mapping from source ID to its partition.
-        id2partitions: dict[int, tuple[int, int]] = {}
-        id2chunk_id: dict[int, int] = {}
-        for row in result:
-            id2partitions[row[0]] = row[1:3]
-            if row[3] is not None:
-                id2chunk_id[row[0]] = row[3]
-
-        # make sure we know partitions for each ID
-        if set(id2partitions) != set(idMap):
-            missing = ",".join(str(item) for item in set(idMap) - set(id2partitions))
-            raise ValueError(f"Following DiaSource IDs do not exist in the database: {missing}")
-
-        # Reassign in standard tables
-        queries: list[tuple[cassandra.query.PreparedStatement, tuple]] = []
-        for diaSourceId, ssObjectId in idMap.items():
-            apdb_part, apdb_time_part = id2partitions[diaSourceId]
-            if config.partitioning.time_partition_tables:
-                table_name = context.schema.tableName(ApdbTables.DiaSource, apdb_time_part)
-                update = (
-                    Update(self._keyspace, table_name)
-                    .values(
-                        C("ssObjectId").update(ssObjectId),
-                        C("diaObjectId").update(None),
-                        C(reassign_time_column).update(reassignTime),
-                    )
-                    .where(C("apdb_part") == apdb_part)
-                    .where(C("diaSourceId") == diaSourceId)
-                )
-            else:
-                table_name = context.schema.tableName(ApdbTables.DiaSource)
-                update = (
-                    Update(self._keyspace, table_name)
-                    .values(
-                        C("ssObjectId").update(ssObjectId),
-                        C("diaObjectId").update(None),
-                        C(reassign_time_column).update(reassignTime),
-                    )
-                    .where(C("apdb_part") == apdb_part)
-                    .where(C("apdb_time_part") == apdb_time_part)
-                    .where(C("diaSourceId") == diaSourceId)
-                )
-            queries.append(context.stmt_factory.with_params(update, prepare=True))
-
-        # TODO: (DM-50190) Replication for updated records is not implemented.
-        if id2chunk_id:
-            warnings.warn("Replication of reassigned DiaSource records is not implemented.", stacklevel=2)
-
-        _LOG.debug("%s: will update %d records", table_name, len(idMap))
-        with self._timer("source_reassign_time") as timer:
-            execute_concurrent(context.session, queries, execution_profile="write")
-            timer.add_values(source_count=len(idMap))
 
     def withdrawDiaSources(
         self,
@@ -1782,47 +1698,6 @@ class ApdbCassandra(Apdb):
                 "Writing into the last temporal partition. Partition range needs to be extended soon.",
                 stacklevel=3,
             )
-
-    def _storeDiaSourcesPartitions(
-        self,
-        sources: pandas.DataFrame,
-        visit_time: astropy.time.Time,
-        replica_chunk: ReplicaChunk | None,
-        subchunk: int | None,
-    ) -> list[_BoundStatement]:
-        """Store mapping of diaSourceId to its partitioning values.
-
-        Parameters
-        ----------
-        sources : `pandas.DataFrame`
-            Catalog containing DiaSource records
-        visit_time : `astropy.time.Time`
-            Time of the current visit.
-        replica_chunk : `ReplicaChunk` or `None`
-            Replication chunk, or `None` when replication is disabled.
-        subchunk : `int` or `None`
-            Replication sub-chunk, or `None` when replication is disabled or
-            sub-chunking is not used.
-
-        Returns
-        -------
-        statements
-            List of statements, empty list returned when
-            ``config.atomic_updates`` is `False`.
-        """
-        context = self._context
-
-        id_map = cast(pandas.DataFrame, sources[["diaSourceId", "apdb_part"]])
-        extra_columns = {
-            "apdb_time_part": context.partitioner.time_partition(visit_time),
-            "apdb_replica_chunk": replica_chunk.id if replica_chunk is not None else None,
-        }
-        if context.has_chunk_sub_partitions:
-            extra_columns["apdb_replica_subchunk"] = subchunk
-
-        return self._storeObjectsPandas(
-            id_map, ExtraTables.DiaSourceToPartition, extra_columns=extra_columns, time_part=None
-        )
 
     def _storeObjectsPandas(
         self,

@@ -461,23 +461,6 @@ class Apdb(ABC):
         raise NotImplementedError()
 
     @abstractmethod
-    def reassignDiaSources(self, idMap: Mapping[int, int]) -> None:
-        """Associate DiaSources with SSObjects, dis-associating them
-        from DiaObjects.
-
-        Parameters
-        ----------
-        idMap : `Mapping`
-            Maps DiaSource IDs to their new SSObject IDs.
-
-        Raises
-        ------
-        ValueError
-            Raised if DiaSource ID does not exist in the database.
-        """
-        raise NotImplementedError()
-
-    @abstractmethod
     def withdrawDiaSources(
         self,
         diaSourceIds: Iterable[DiaSourceId],

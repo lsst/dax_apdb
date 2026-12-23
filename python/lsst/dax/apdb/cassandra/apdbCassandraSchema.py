@@ -111,9 +111,6 @@ class ExtraTables(enum.Enum):
     ApdbUpdateRecordChunks = "ApdbUpdateRecordChunks"
     """Name of the table for ApdbUpdateRecord chunk data."""
 
-    DiaSourceToPartition = "DiaSourceToPartition"
-    """Maps diaSourceId to its partition values (pixel and time)."""
-
     DiaObjectLastToPartition = "DiaObjectLastToPartition"
     """Maps last diaObjectId version to its partition (pixel)."""
 
@@ -373,46 +370,6 @@ class ApdbCassandraSchema:
                 "cassandra:partitioning_columns": ["dedup_part"],
                 "cassandra:apdb_column_names": found_column_names,
             },
-        )
-
-        # This table maps DiaSource ID to its partitions in DiaSource table and
-        # DiaSourceChunks tables.
-        extra_tables[ExtraTables.DiaSourceToPartition] = schema_model.Table(
-            id="#" + ExtraTables.DiaSourceToPartition.value,
-            name=ExtraTables.DiaSourceToPartition.table_name(self._prefix),
-            columns=[
-                schema_model.Column(
-                    id="#diaSourceId",
-                    name="diaSourceId",
-                    datatype=felis.datamodel.DataType.long,
-                    nullable=False,
-                ),
-                schema_model.Column(
-                    id="#apdb_part", name="apdb_part", datatype=felis.datamodel.DataType.long, nullable=False
-                ),
-                schema_model.Column(
-                    id="#apdb_time_part",
-                    name="apdb_time_part",
-                    datatype=felis.datamodel.DataType.int,
-                    nullable=False,
-                ),
-                schema_model.Column(
-                    id="#apdb_replica_chunk",
-                    name="apdb_replica_chunk",
-                    datatype=felis.datamodel.DataType.long,
-                    nullable=True,
-                ),
-                schema_model.Column(
-                    id="#apdb_replica_subchunk",
-                    name="apdb_replica_subchunk",
-                    datatype=felis.datamodel.DataType.int,
-                    nullable=True,
-                ),
-            ],
-            primary_key=[],
-            indexes=[],
-            constraints=[],
-            annotations={"cassandra:partitioning_columns": ["diaSourceId"]},
         )
 
         # This table maps diaObjectId to its partition in DiaObjectLast table.
