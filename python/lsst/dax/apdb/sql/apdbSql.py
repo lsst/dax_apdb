@@ -1036,36 +1036,6 @@ class ApdbSql(Apdb):
         data_json = json.dumps(data)
         self._metadata.set(self.metadataDedupKey, data_json, force=True)
 
-    def reassignDiaSources(self, idMap: Mapping[int, int]) -> None:
-        # docstring is inherited from a base class
-
-        timestamp: float | datetime.datetime
-        now = self._current_time()
-        timestamp_column = self._timestamp_column_name("ssObjectReassocTime")
-        timestamp = self._timestamp_column_value(now)
-
-        table = self._schema.get_table(ApdbTables.DiaSource)
-        query = table.update().where(table.columns["diaSourceId"] == sql.bindparam("srcId"))
-
-        with self._engine.begin() as conn:
-            # Need to make sure that every ID exists in the database, but
-            # executemany may not support rowcount, so iterate and check what
-            # is missing.
-            missing_ids: list[int] = []
-            for key, value in idMap.items():
-                params = {
-                    "srcId": key,
-                    "diaObjectId": 0,
-                    "ssObjectId": value,
-                    timestamp_column: timestamp,
-                }
-                result = conn.execute(query, params)
-                if result.rowcount == 0:
-                    missing_ids.append(key)
-            if missing_ids:
-                missing = ",".join(str(item) for item in missing_ids)
-                raise ValueError(f"Following DiaSource IDs do not exist in the database: {missing}")
-
     def withdrawDiaSources(
         self,
         diaSourceIds: Iterable[DiaSourceId],

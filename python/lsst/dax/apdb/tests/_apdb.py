@@ -1093,35 +1093,6 @@ class ApdbTest(TestCaseMixin, ABC):
 
                 _check_chunks(replica_chunks, 600)
 
-    def test_reassignObjects(self) -> None:
-        """Reassign DiaObjects."""
-        # don't care about sources.
-        config = self.make_instance()
-        with closing(Apdb.from_config(config)) as apdb:
-            region = self.make_region()
-            visit_time = self.visit_time
-            objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
-            oids = list(objects["diaObjectId"])
-            sources = makeSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
-            apdb.store(visit_time, objects, sources)
-
-            # read it back and filter by ID
-            res = apdb.getDiaSources(region, oids, visit_time)
-            self.assert_catalog(res, len(sources), ApdbTables.DiaSource)
-
-            apdb.reassignDiaSources({1: 1, 2: 2, 5: 5})
-            res = apdb.getDiaSources(region, oids, visit_time)
-            self.assert_catalog(res, len(sources) - 3, ApdbTables.DiaSource)
-
-            with self.assertRaisesRegex(ValueError, r"do not exist.*\D1000"):
-                apdb.reassignDiaSources(
-                    {
-                        1000: 1,
-                        7: 3,
-                    }
-                )
-            self.assert_catalog(res, len(sources) - 3, ApdbTables.DiaSource)
-
     def test_storeUpdateRecord(self) -> None:
         """Test _storeUpdateRecord() method."""
         config = self.make_instance()
