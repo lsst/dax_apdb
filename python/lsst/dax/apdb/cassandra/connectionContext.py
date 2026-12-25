@@ -24,6 +24,7 @@ from __future__ import annotations
 __all__ = ["ConnectionContext", "DbVersions"]
 
 import dataclasses
+import functools
 import logging
 from collections.abc import Mapping
 
@@ -174,7 +175,7 @@ class ConnectionContext:
             has_chunk_sub_partitions=self.has_chunk_sub_partitions,
         )
 
-    @property
+    @functools.cached_property
     def time_partitions_range(self) -> ApdbCassandraTimePartitionRange | None:
         """Time partition range or None if instance does not use
         time-partitioned tables (`ApdbCassandraTimePartitionRange` or `None`).
