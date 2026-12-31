@@ -34,6 +34,7 @@ Individual tests create and destroy unique keyspaces in the cluster, there is
 no need to pre-create a keyspace with predefined name.
 """
 
+import contextlib
 import os
 import unittest
 import unittest.mock
@@ -42,6 +43,7 @@ from typing import Any
 
 import astropy.time
 import felis.datamodel
+import numpy
 
 import lsst.utils.tests
 from lsst.dax.apdb import (
@@ -121,6 +123,26 @@ class ApdbCassandraTestCase(ApdbCassandraMixin, ApdbTest, unittest.TestCase):
 
     def _count_after_reset_dedup(self, count_before: int) -> int:
         return 0
+
+    def test_storeObjects_reset_column(self) -> None:
+        """Test that a newer version of DiaObject can clear a column."""
+        config = self.make_instance()
+        with contextlib.closing(Apdb.from_config(config)) as apdb:
+            region = self.make_region()
+            catalog = makeObjectCatalog(region, 10, use_mjd=self.use_mjd)
+            column = "firstDiaSourceMjdTai"
+
+            some_missing = catalog.copy()
+            some_missing.loc[:4, column] = numpy.nan
+            all_missing = catalog.drop(columns=column)
+
+            visit_time = self.visit_time
+            for objects, count in ((catalog, 0), (some_missing, 5), (catalog, 0), (all_missing, 10)):
+                apdb.store(visit_time, objects)
+                res = apdb.getDiaObjects(region)
+                self.assertEqual(len(res), len(catalog))
+                self.assertEqual(res[column].isna().sum(), count)
+                visit_time += astropy.time.TimeDelta(120.0, format="sec")
 
     def test_batch_limits(self) -> None:
         """Test options that limit the size of a batch."""

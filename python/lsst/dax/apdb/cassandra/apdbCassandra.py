@@ -1566,7 +1566,16 @@ class ApdbCassandra(Apdb):
         if context.schema.check_column(ApdbTables.DiaObjectLast, validity_start_column):
             extra_columns[validity_start_column] = timestamp
 
-        updates += self._storeObjectsPandas(objs, ApdbTables.DiaObjectLast, extra_columns=extra_columns)
+        # A record in DiaObjectLast can replace an existing one, columns that
+        # are missing from the catalog have to be reset.
+        missing_columns = {
+            name: None
+            for name, column in context.schema.getColumnMap(ApdbTables.DiaObjectLast).items()
+            if column.nullable and name not in objs.columns
+        }
+        updates += self._storeObjectsPandas(
+            objs, ApdbTables.DiaObjectLast, extra_columns=missing_columns | extra_columns
+        )
 
         extra_columns[validity_start_column] = timestamp
         visit_time_part = context.partitioner.time_partition(visit_time)
@@ -1770,6 +1779,10 @@ class ApdbCassandra(Apdb):
 
         max_batch_rows = self._batch_size(table_name)
 
+        # UNSET_VALUE avoids creating a tombstone but it does not change the
+        # value of an existing record. Only DiaObjectLast records are replaced.
+        missing_value = None if table_name is ApdbTables.DiaObjectLast else UNSET_VALUE
+
         # Multi-partition batches are problematic in general, so we want to
         # group records in a batch by their partition key.
         values_by_key: dict[tuple, list[list]] = defaultdict(list)
@@ -1790,12 +1803,12 @@ class ApdbCassandra(Apdb):
                         # datetime is in milliseconds
                         value = int(value * 1000)
                 value = literal(value)
-                values.append(UNSET_VALUE if value is None else value)
+                values.append(missing_value if value is None else value)
                 if field in partition_columns:
                     partitioning_values[field] = value
             for field in extra_fields:
                 value = literal(extra_columns[field])
-                values.append(UNSET_VALUE if value is None else value)
+                values.append(missing_value if value is None else value)
                 if field in partition_columns:
                     partitioning_values[field] = value
 
