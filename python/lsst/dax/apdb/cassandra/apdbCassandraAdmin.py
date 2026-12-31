@@ -44,6 +44,7 @@ from ..apdbAdmin import ApdbAdmin, DiaForcedSourceLocator, DiaObjectLocator, Dia
 from ..apdbSchema import ApdbTables
 from ..monitor import MonAgent
 from ..timer import Timer
+from .apdbCassandraSchema import ExtraTables
 from .cassandra_utils import StatementFactory, execute_concurrent, quote_id
 from .config import ApdbCassandraConfig, ApdbCassandraTimePartitionRange
 from .queries import Column as C  # noqa: N817
@@ -117,14 +118,15 @@ class ApdbCassandraAdmin(ApdbAdmin):
         with SessionContext(config) as session:
             stmt_factory = StatementFactory(session)
 
-            # Get names of all keyspaces containing DiaSource table
-            table_name = ApdbTables.DiaSource.table_name()
-            query = Select("system_schema", "tables", ["keyspace_name"], extra_clause="ALLOW FILTERING")
-            query = query.where(C("table_name") == table_name)
+            # Get names of all keyspaces containing DiaObjectLast table. This
+            # table always exists and it is never partitioned by time, but its
+            # name can have a prefix.
+            table_name = ApdbTables.DiaObjectLast.table_name()
+            query = Select("system_schema", "tables", ["keyspace_name", "table_name"])
             stmt, params = stmt_factory.with_params(query)
 
             result = session.execute(stmt, params)
-            keyspaces = [row[0] for row in result.all()]
+            keyspaces = sorted({row[0] for row in result.all() if row[1].endswith(table_name)})
 
             if not keyspaces:
                 return []
@@ -226,12 +228,13 @@ class ApdbCassandraAdmin(ApdbAdmin):
         object_deletes = []
         object_count = 0
         # Delete from DiaObjectLast table.
+        table_name = context.schema.tableName(ApdbTables.DiaObjectLast)
         for apdb_part, oids in partitions.items():
             oids = sorted(oids)
             object_count += len(oids)
             for oid_chunk in chunk_iterable(oids, 1000):
                 query = (
-                    Delete(keyspace, "DiaObjectLast")
+                    Delete(keyspace, table_name)
                     .where(C("apdb_part") == apdb_part)
                     .where(C("diaObjectId").in_(oid_chunk))
                 )
@@ -279,8 +282,9 @@ class ApdbCassandraAdmin(ApdbAdmin):
                         object_deletes.append(context.stmt_factory.with_params(query))
 
         # Delete from DiaObjectLastToPartition table.
+        table_name = context.schema.tableName(ExtraTables.DiaObjectLastToPartition)
         for oid_chunk in chunk_iterable(sorted(object_ids), 1000):
-            query = Delete(keyspace, "DiaObjectLastToPartition").where(C("diaObjectId").in_(oid_chunk))
+            query = Delete(keyspace, table_name).where(C("diaObjectId").in_(oid_chunk))
             object_deletes.append(context.stmt_factory.with_params(query))
 
         # Group sources by partition.
