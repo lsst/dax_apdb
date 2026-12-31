@@ -36,6 +36,7 @@ no need to pre-create a keyspace with predefined name.
 
 import os
 import unittest
+import unittest.mock
 from typing import Any
 
 import astropy.time
@@ -56,7 +57,11 @@ from lsst.dax.apdb.cassandra.connectionContext import ConnectionContext
 from lsst.dax.apdb.cassandra.sessionFactory import SessionFactory
 from lsst.dax.apdb.pixelization import Pixelization
 from lsst.dax.apdb.tests import ApdbSchemaUpdateTest, ApdbTest, cassandra_mixin
-from lsst.dax.apdb.tests.data_factory import makeObjectCatalog
+from lsst.dax.apdb.tests.data_factory import (
+    makeForcedSourceCatalog,
+    makeObjectCatalog,
+    makeSourceCatalog,
+)
 from lsst.dax.apdb.tests.utils import modified_environment
 
 TEST_SCHEMA = os.path.join(os.path.abspath(os.path.dirname(__file__)), "config/schema-apdb.yaml")
@@ -114,6 +119,28 @@ class ApdbCassandraTestCase(ApdbCassandraMixin, ApdbTest, unittest.TestCase):
 
     def _count_after_reset_dedup(self, count_before: int) -> int:
         return 0
+
+    def test_store_partial_failure(self) -> None:
+        """Test that visit is known if only some of its batches are stored."""
+        config = self.make_instance()
+        assert isinstance(config, ApdbCassandraConfig)
+        # Forces more than one batch.
+        config.batch_statement_limit = 150
+        apdb = Apdb.from_config(config)
+
+        region = self.make_region()
+        visit_time = self.visit_time
+        objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
+        sources = makeSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
+        fsources = makeForcedSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
+
+        self.assertFalse(apdb.containsVisitDetector(visit=1, detector=1))
+        with unittest.mock.patch(
+            "lsst.dax.apdb.cassandra.apdbCassandra.execute_concurrent", side_effect=RuntimeError
+        ):
+            with self.assertRaises(RuntimeError):
+                apdb.store(visit_time, objects, sources, fsources)
+        self.assertTrue(apdb.containsVisitDetector(visit=1, detector=1))
 
 
 class ApdbCassandraPerMonthTestCase(ApdbCassandraTestCase):

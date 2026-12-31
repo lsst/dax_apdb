@@ -709,6 +709,7 @@ class ApdbCassandra(Apdb):
         # batches.
         regular_inserts: list[_BoundStatement] = []
         fsources_inserts: list[_BoundStatement] = []
+        visit_inserts: list[_BoundStatement] = []
 
         if visit_detector:
             # Typically there is only one entry, do not bother with
@@ -717,7 +718,8 @@ class ApdbCassandra(Apdb):
             query = Insert(self._keyspace, table_name, ("visit", "detector"))
             stmt = context.stmt_factory(query, prepare=True)
             if config.atomic_updates:
-                regular_inserts += [_BoundStatement(stmt, item) for item in visit_detector]
+                visit_inserts = [_BoundStatement(stmt, item) for item in visit_detector]
+                regular_inserts += visit_inserts
             else:
                 for item in visit_detector:
                     context.session.execute(stmt, item, execution_profile="write")
@@ -760,7 +762,15 @@ class ApdbCassandra(Apdb):
                 batches.append((batch, None))
 
             with self._timer("insert_time", tags={"table": "multi-table", "method": "store"}) as timer:
-                execute_concurrent(context.session, batches, execution_profile="write")
+                if len(batches) > 1:
+                    # Several batches are not atomic. Store visit/detector on
+                    # its own before all batches, so that there is a record of
+                    # attempted write if only some of the batches are stored.
+                    for insert in visit_inserts:
+                        context.session.execute(insert.statement, execution_profile="write")
+                # Send batches one at a time and stop at the first failure, so
+                # that sources are never stored without their DiaObjects.
+                execute_concurrent(context.session, batches, execution_profile="write", concurrency=1)
                 row_count = len(regular_inserts) + len(fsources_inserts)
                 timer.add_values(
                     row_count=row_count,
