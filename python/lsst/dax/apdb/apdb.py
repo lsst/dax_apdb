@@ -334,6 +334,13 @@ class Apdb(ABC):
         present : `bool`
             `True` if given visit/detector combination was stored in APDB,
             `False` otherwise.
+
+        Notes
+        -----
+        This method is for checks shortly after processing of a visit, e.g. to
+        decide whether it can be repeated. An implementation may keep the
+        record of a visit for a limited time, and return `False` for older
+        visits. Cassandra implementation keeps it for 24 hours.
         """
         raise NotImplementedError()
 
