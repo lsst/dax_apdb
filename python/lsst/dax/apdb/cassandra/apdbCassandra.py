@@ -1089,21 +1089,19 @@ class ApdbCassandra(Apdb):
         stmt = context.stmt_factory(query, prepare=False)
 
         result = context.session.execute(stmt, execution_profile="read_tuples")
+        # The value is NULL if the table is empty.
         max_value = result.one()[0]
-        if self._schema.has_mjd_timestamps:
-            max_validity_start = astropy.time.Time(max_value, format="mjd", scale="tai")
-        else:
-            max_validity_start = astropy.time.Time(max_value, format="datetime", scale="tai")
+        if max_value is not None:
+            time_format = "mjd" if self._schema.has_mjd_timestamps else "datetime"
+            max_validity_start = astropy.time.Time(max_value, format=time_format, scale="tai")
 
-        # If max time is lower than dedup time we can do TRUNCATE.
-        if dedup_time >= max_validity_start:
-            query_str = f'TRUNCATE TABLE "{self._keyspace}"."{table_name}"'
-            context.session.execute(query_str, execution_profile="write")
-        else:
-            dedup_time_value = self._timestamp_column_value(dedup_time)
-            delete = Delete(self._keyspace, table_name).where(C(validity_start_column) < dedup_time_value)
-            stmt, params = context.stmt_factory.with_params(delete)
-            context.session.execute(stmt, params, execution_profile="write")
+            # Cassandra cannot delete rows by time without their partition and
+            # diaObjectId. If there are records newer than dedup time then
+            # keep everything, getDiaObjectsForDedup skips the older records,
+            # and they are removed when all records are older than dedup time.
+            if dedup_time > max_validity_start:
+                query_str = f'TRUNCATE TABLE "{self._keyspace}"."{table_name}"'
+                context.session.execute(query_str, execution_profile="write")
 
         # Store dedup time.
         data = {"dedup_time_iso_tai": dedup_time.tai.to_value("iso")}

@@ -803,6 +803,29 @@ class ApdbTest(TestCaseMixin, ABC):
             catalog = apdb.getDiaObjectsForDedup()
             self.assertEqual(len(catalog), 0)
 
+    def test_resetDedup_later_objects(self) -> None:
+        """Test that resetDedup keeps objects stored after dedup time."""
+        config = self.make_instance()
+        with closing(Apdb.from_config(config)) as apdb:
+            region = self.make_region()
+            objects1 = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
+            objects2 = makeObjectCatalog(region, 50, start_id=1000, use_mjd=self.use_mjd)
+
+            visit_time1 = astropy.time.Time("2021-01-01T00:00:00", format="isot", scale="tai")
+            dedup_time = astropy.time.Time("2021-01-01T12:00:00", format="isot", scale="tai")
+            visit_time2 = astropy.time.Time("2021-01-02T00:00:00", format="isot", scale="tai")
+
+            # Nothing was stored yet.
+            apdb.resetDedup(visit_time1)
+            self.assertEqual(len(apdb.getDiaObjectsForDedup()), 0)
+
+            apdb.store(visit_time1, objects1)
+            apdb.store(visit_time2, objects2)
+            apdb.resetDedup(dedup_time)
+
+            catalog = apdb.getDiaObjectsForDedup()
+            self.assertEqual(set(catalog["diaObjectId"]), set(objects2["diaObjectId"]))
+
     def _count_after_reset_dedup(self, count_before: int) -> int:
         """Return the number of rows that will be returned by
         getDiaObjectsForDedup() after resetDedup() was called. For SQL backend
