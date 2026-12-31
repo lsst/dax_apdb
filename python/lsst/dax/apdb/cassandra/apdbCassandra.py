@@ -26,6 +26,7 @@ __all__ = ["ApdbCassandra"]
 import datetime
 import json
 import logging
+import math
 import random
 import uuid
 import warnings
@@ -1767,7 +1768,7 @@ class ApdbCassandra(Apdb):
         if missing_columns:
             raise ValueError(f"Primary key columns are missing from catalog: {missing_columns}")
 
-        batch_size = self._batch_size(table_name)
+        max_batch_rows = self._batch_size(table_name)
 
         # Multi-partition batches are problematic in general, so we want to
         # group records in a batch by their partition key.
@@ -1816,7 +1817,7 @@ class ApdbCassandra(Apdb):
             batches = []
             batch_sizes = []
             for key_values in values_by_key.values():
-                for values_chunk in chunk_iterable(key_values, batch_size):
+                for values_chunk in chunk_iterable(key_values, max_batch_rows):
                     batch = cassandra.query.BatchStatement()
                     batch_size = 0
                     for row_values in values_chunk:
@@ -2010,6 +2011,7 @@ class ApdbCassandra(Apdb):
         count_limit = 65_535
         if 0 < config.batch_statement_limit < count_limit:
             count_limit = config.batch_statement_limit
+        size_limit = config.batch_size_limit if config.batch_size_limit > 0 else math.inf
 
         def _statement_chunks(
             statements: list[_BoundStatement],
@@ -2018,8 +2020,8 @@ class ApdbCassandra(Apdb):
             current_size = 0
             for stmt in statements:
                 stmt_size = stmt.size
-                if current_size + stmt_size > config.batch_size_limit or len(stmts) >= count_limit:
-                    assert stmts, "expect one or more statements here"
+                # A single statement can be larger than the limit.
+                if stmts and (current_size + stmt_size > size_limit or len(stmts) >= count_limit):
                     yield stmts, current_size
                     stmts = []
                     current_size = 0
@@ -2038,7 +2040,7 @@ class ApdbCassandra(Apdb):
             len(regular_batches) == 1
             and len(fsources_batches) == 1
             and len(regular_batches[0][0]) + len(fsources_batches[0][0]) <= count_limit
-            and regular_batches[0][1] + fsources_batches[0][1] < config.batch_size_limit
+            and regular_batches[0][1] + fsources_batches[0][1] <= size_limit
         ):
             # Merge into one list.
             statements_list = [

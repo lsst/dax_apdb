@@ -37,6 +37,7 @@ no need to pre-create a keyspace with predefined name.
 import os
 import unittest
 import unittest.mock
+from collections.abc import Sized
 from typing import Any
 
 import astropy.time
@@ -53,6 +54,7 @@ from lsst.dax.apdb import (
 )
 from lsst.dax.apdb.cassandra import ApdbCassandra, ApdbCassandraConfig
 from lsst.dax.apdb.cassandra.apdbCassandraSchema import ExtraTables
+from lsst.dax.apdb.cassandra.cassandra_utils import execute_concurrent
 from lsst.dax.apdb.cassandra.connectionContext import ConnectionContext
 from lsst.dax.apdb.cassandra.sessionFactory import SessionFactory
 from lsst.dax.apdb.pixelization import Pixelization
@@ -119,6 +121,32 @@ class ApdbCassandraTestCase(ApdbCassandraMixin, ApdbTest, unittest.TestCase):
 
     def _count_after_reset_dedup(self, count_before: int) -> int:
         return 0
+
+    def test_batch_limits(self) -> None:
+        """Test options that limit the size of a batch."""
+        region = self.make_region()
+        objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
+        sources = makeSourceCatalog(objects, self.visit_time, use_mjd=self.use_mjd)
+
+        # Values of batch_size_limit and batch_statement_limit, the first is
+        # disabled if it is not positive.
+        for size_limit, statement_limit in ((0, 20), (1, 20), (5_000_000, 20)):
+            with self.subTest(size_limit=size_limit, statement_limit=statement_limit):
+                config = self.make_instance(drop=True)
+                assert isinstance(config, ApdbCassandraConfig)
+                config.batch_size_limit = size_limit
+                config.batch_statement_limit = statement_limit
+                apdb = Apdb.from_config(config)
+                with unittest.mock.patch(
+                    "lsst.dax.apdb.cassandra.apdbCassandra.execute_concurrent", side_effect=execute_concurrent
+                ) as mock:
+                    apdb.store(self.visit_time, objects, sources)
+                # Statements that are not batches do not have a length.
+                statements = [item[0] for call in mock.call_args_list for item in call.args[1]]
+                batches = [item for item in statements if isinstance(item, Sized)]
+                self.assertLessEqual(max(len(batch) for batch in batches), statement_limit)
+                result = apdb.getDiaSources(region, None, self.visit_time)
+                self.assert_catalog(result, len(sources), ApdbTables.DiaSource)
 
     def test_store_partial_failure(self) -> None:
         """Test that visit is known if only some of its batches are stored."""
