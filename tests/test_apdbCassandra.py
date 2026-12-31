@@ -34,12 +34,16 @@ Individual tests create and destroy unique keyspaces in the cluster, there is
 no need to pre-create a keyspace with predefined name.
 """
 
+import contextlib
 import os
 import unittest
+import unittest.mock
+from collections.abc import Sized
 from typing import Any
 
 import astropy.time
 import felis.datamodel
+import numpy
 
 import lsst.utils.tests
 from lsst.dax.apdb import (
@@ -52,11 +56,16 @@ from lsst.dax.apdb import (
 )
 from lsst.dax.apdb.cassandra import ApdbCassandra, ApdbCassandraConfig
 from lsst.dax.apdb.cassandra.apdbCassandraSchema import ExtraTables
+from lsst.dax.apdb.cassandra.cassandra_utils import execute_concurrent
 from lsst.dax.apdb.cassandra.connectionContext import ConnectionContext
 from lsst.dax.apdb.cassandra.sessionFactory import SessionFactory
 from lsst.dax.apdb.pixelization import Pixelization
 from lsst.dax.apdb.tests import ApdbSchemaUpdateTest, ApdbTest, cassandra_mixin
-from lsst.dax.apdb.tests.data_factory import makeObjectCatalog
+from lsst.dax.apdb.tests.data_factory import (
+    makeForcedSourceCatalog,
+    makeObjectCatalog,
+    makeSourceCatalog,
+)
 from lsst.dax.apdb.tests.utils import modified_environment
 
 TEST_SCHEMA = os.path.join(os.path.abspath(os.path.dirname(__file__)), "config/schema-apdb.yaml")
@@ -114,6 +123,74 @@ class ApdbCassandraTestCase(ApdbCassandraMixin, ApdbTest, unittest.TestCase):
 
     def _count_after_reset_dedup(self, count_before: int) -> int:
         return 0
+
+    def test_storeObjects_reset_column(self) -> None:
+        """Test that a newer version of DiaObject can clear a column."""
+        config = self.make_instance()
+        with contextlib.closing(Apdb.from_config(config)) as apdb:
+            region = self.make_region()
+            catalog = makeObjectCatalog(region, 10, use_mjd=self.use_mjd)
+            column = "firstDiaSourceMjdTai"
+
+            some_missing = catalog.copy()
+            some_missing.loc[:4, column] = numpy.nan
+            all_missing = catalog.drop(columns=column)
+
+            visit_time = self.visit_time
+            for objects, count in ((catalog, 0), (some_missing, 5), (catalog, 0), (all_missing, 10)):
+                apdb.store(visit_time, objects)
+                res = apdb.getDiaObjects(region)
+                self.assertEqual(len(res), len(catalog))
+                self.assertEqual(res[column].isna().sum(), count)
+                visit_time += astropy.time.TimeDelta(120.0, format="sec")
+
+    def test_batch_limits(self) -> None:
+        """Test options that limit the size of a batch."""
+        region = self.make_region()
+        objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
+        sources = makeSourceCatalog(objects, self.visit_time, use_mjd=self.use_mjd)
+
+        # Values of batch_size_limit and batch_statement_limit, the first is
+        # disabled if it is not positive.
+        for size_limit, statement_limit in ((0, 20), (1, 20), (5_000_000, 20)):
+            with self.subTest(size_limit=size_limit, statement_limit=statement_limit):
+                config = self.make_instance(drop=True)
+                assert isinstance(config, ApdbCassandraConfig)
+                config.batch_size_limit = size_limit
+                config.batch_statement_limit = statement_limit
+                apdb = Apdb.from_config(config)
+                with unittest.mock.patch(
+                    "lsst.dax.apdb.cassandra.apdbCassandra.execute_concurrent", side_effect=execute_concurrent
+                ) as mock:
+                    apdb.store(self.visit_time, objects, sources)
+                # Statements that are not batches do not have a length.
+                statements = [item[0] for call in mock.call_args_list for item in call.args[1]]
+                batches = [item for item in statements if isinstance(item, Sized)]
+                self.assertLessEqual(max(len(batch) for batch in batches), statement_limit)
+                result = apdb.getDiaSources(region, None, self.visit_time)
+                self.assert_catalog(result, len(sources), ApdbTables.DiaSource)
+
+    def test_store_partial_failure(self) -> None:
+        """Test that visit is known if only some of its batches are stored."""
+        config = self.make_instance()
+        assert isinstance(config, ApdbCassandraConfig)
+        # Forces more than one batch.
+        config.batch_statement_limit = 150
+        apdb = Apdb.from_config(config)
+
+        region = self.make_region()
+        visit_time = self.visit_time
+        objects = makeObjectCatalog(region, 100, use_mjd=self.use_mjd)
+        sources = makeSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
+        fsources = makeForcedSourceCatalog(objects, visit_time, use_mjd=self.use_mjd)
+
+        self.assertFalse(apdb.containsVisitDetector(visit=1, detector=1))
+        with unittest.mock.patch(
+            "lsst.dax.apdb.cassandra.apdbCassandra.execute_concurrent", side_effect=RuntimeError
+        ):
+            with self.assertRaises(RuntimeError):
+                apdb.store(visit_time, objects, sources, fsources)
+        self.assertTrue(apdb.containsVisitDetector(visit=1, detector=1))
 
 
 class ApdbCassandraPerMonthTestCase(ApdbCassandraTestCase):

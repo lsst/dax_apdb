@@ -25,6 +25,7 @@ import gc
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from typing import Any
@@ -46,6 +47,8 @@ from lsst.dax.apdb import (
 from lsst.dax.apdb.pixelization import Pixelization
 from lsst.dax.apdb.sql import ApdbSql, ApdbSqlConfig
 from lsst.dax.apdb.tests import ApdbSchemaUpdateTest, ApdbTest
+from lsst.dax.apdb.tests.data_factory import makeObjectCatalog
+from lsst.dax.apdb.tests.utils import modified_environment
 
 try:
     import testing.postgresql
@@ -166,6 +169,27 @@ class ApdbSQLiteTestCaseReplica(ApdbSQLiteTestCase):
 
     enable_replica = True
     meta_row_count = 4
+
+    def test_replica_chunk_time(self) -> None:
+        """Test that time of a chunk does not depend on a local time zone."""
+        config = self.make_instance()
+        with closing(Apdb.from_config(config)) as apdb:
+            apdb.store(self.visit_time, makeObjectCatalog(self.make_region(), 1))
+
+        # Reset local time zone after the environment is restored.
+        self.addCleanup(time.tzset)
+        for tz in ("UTC", "America/Santiago", "Asia/Tokyo"):
+            with (
+                self.subTest(tz=tz),
+                modified_environment(TZ=tz),
+                closing(ApdbReplica.from_config(config)) as apdb_replica,
+            ):
+                time.tzset()
+                chunks = apdb_replica.getReplicaChunks()
+                assert chunks is not None
+                self.assertEqual(len(chunks), 1)
+                delta = chunks[0].last_update_time - self.visit_time
+                self.assertAlmostEqual(delta.to_value("sec"), 0.0, places=3)
 
 
 @unittest.skipUnless(testing is not None, "testing.postgresql module not found")

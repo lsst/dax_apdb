@@ -26,6 +26,7 @@ __all__ = ["ApdbCassandra"]
 import datetime
 import json
 import logging
+import math
 import random
 import uuid
 import warnings
@@ -709,6 +710,7 @@ class ApdbCassandra(Apdb):
         # batches.
         regular_inserts: list[_BoundStatement] = []
         fsources_inserts: list[_BoundStatement] = []
+        visit_inserts: list[_BoundStatement] = []
 
         if visit_detector:
             # Typically there is only one entry, do not bother with
@@ -717,7 +719,8 @@ class ApdbCassandra(Apdb):
             query = Insert(self._keyspace, table_name, ("visit", "detector"))
             stmt = context.stmt_factory(query, prepare=True)
             if config.atomic_updates:
-                regular_inserts += [_BoundStatement(stmt, item) for item in visit_detector]
+                visit_inserts = [_BoundStatement(stmt, item) for item in visit_detector]
+                regular_inserts += visit_inserts
             else:
                 for item in visit_detector:
                     context.session.execute(stmt, item, execution_profile="write")
@@ -760,7 +763,15 @@ class ApdbCassandra(Apdb):
                 batches.append((batch, None))
 
             with self._timer("insert_time", tags={"table": "multi-table", "method": "store"}) as timer:
-                execute_concurrent(context.session, batches, execution_profile="write")
+                if len(batches) > 1:
+                    # Several batches are not atomic. Store visit/detector on
+                    # its own before all batches, so that there is a record of
+                    # attempted write if only some of the batches are stored.
+                    for insert in visit_inserts:
+                        context.session.execute(insert.statement, execution_profile="write")
+                # Send batches one at a time and stop at the first failure, so
+                # that sources are never stored without their DiaObjects.
+                execute_concurrent(context.session, batches, execution_profile="write", concurrency=1)
                 row_count = len(regular_inserts) + len(fsources_inserts)
                 timer.add_values(
                     row_count=row_count,
@@ -1089,21 +1100,19 @@ class ApdbCassandra(Apdb):
         stmt = context.stmt_factory(query, prepare=False)
 
         result = context.session.execute(stmt, execution_profile="read_tuples")
+        # The value is NULL if the table is empty.
         max_value = result.one()[0]
-        if self._schema.has_mjd_timestamps:
-            max_validity_start = astropy.time.Time(max_value, format="mjd", scale="tai")
-        else:
-            max_validity_start = astropy.time.Time(max_value, format="datetime", scale="tai")
+        if max_value is not None:
+            time_format = "mjd" if self._schema.has_mjd_timestamps else "datetime"
+            max_validity_start = astropy.time.Time(max_value, format=time_format, scale="tai")
 
-        # If max time is lower than dedup time we can do TRUNCATE.
-        if dedup_time >= max_validity_start:
-            query_str = f'TRUNCATE TABLE "{self._keyspace}"."{table_name}"'
-            context.session.execute(query_str, execution_profile="write")
-        else:
-            dedup_time_value = self._timestamp_column_value(dedup_time)
-            delete = Delete(self._keyspace, table_name).where(C(validity_start_column) < dedup_time_value)
-            stmt, params = context.stmt_factory.with_params(delete)
-            context.session.execute(stmt, params, execution_profile="write")
+            # Cassandra cannot delete rows by time without their partition and
+            # diaObjectId. If there are records newer than dedup time then
+            # keep everything, getDiaObjectsForDedup skips the older records,
+            # and they are removed when all records are older than dedup time.
+            if dedup_time > max_validity_start:
+                query_str = f'TRUNCATE TABLE "{self._keyspace}"."{table_name}"'
+                context.session.execute(query_str, execution_profile="write")
 
         # Store dedup time.
         data = {"dedup_time_iso_tai": dedup_time.tai.to_value("iso")}
@@ -1557,7 +1566,16 @@ class ApdbCassandra(Apdb):
         if context.schema.check_column(ApdbTables.DiaObjectLast, validity_start_column):
             extra_columns[validity_start_column] = timestamp
 
-        updates += self._storeObjectsPandas(objs, ApdbTables.DiaObjectLast, extra_columns=extra_columns)
+        # A record in DiaObjectLast can replace an existing one, columns that
+        # are missing from the catalog have to be reset.
+        missing_columns = {
+            name: None
+            for name, column in context.schema.getColumnMap(ApdbTables.DiaObjectLast).items()
+            if column.nullable and name not in objs.columns
+        }
+        updates += self._storeObjectsPandas(
+            objs, ApdbTables.DiaObjectLast, extra_columns=missing_columns | extra_columns
+        )
 
         extra_columns[validity_start_column] = timestamp
         visit_time_part = context.partitioner.time_partition(visit_time)
@@ -1759,7 +1777,11 @@ class ApdbCassandra(Apdb):
         if missing_columns:
             raise ValueError(f"Primary key columns are missing from catalog: {missing_columns}")
 
-        batch_size = self._batch_size(table_name)
+        max_batch_rows = self._batch_size(table_name)
+
+        # UNSET_VALUE avoids creating a tombstone but it does not change the
+        # value of an existing record. Only DiaObjectLast records are replaced.
+        missing_value = None if table_name is ApdbTables.DiaObjectLast else UNSET_VALUE
 
         # Multi-partition batches are problematic in general, so we want to
         # group records in a batch by their partition key.
@@ -1781,12 +1803,12 @@ class ApdbCassandra(Apdb):
                         # datetime is in milliseconds
                         value = int(value * 1000)
                 value = literal(value)
-                values.append(UNSET_VALUE if value is None else value)
+                values.append(missing_value if value is None else value)
                 if field in partition_columns:
                     partitioning_values[field] = value
             for field in extra_fields:
                 value = literal(extra_columns[field])
-                values.append(UNSET_VALUE if value is None else value)
+                values.append(missing_value if value is None else value)
                 if field in partition_columns:
                     partitioning_values[field] = value
 
@@ -1808,7 +1830,7 @@ class ApdbCassandra(Apdb):
             batches = []
             batch_sizes = []
             for key_values in values_by_key.values():
-                for values_chunk in chunk_iterable(key_values, batch_size):
+                for values_chunk in chunk_iterable(key_values, max_batch_rows):
                     batch = cassandra.query.BatchStatement()
                     batch_size = 0
                     for row_values in values_chunk:
@@ -2002,6 +2024,7 @@ class ApdbCassandra(Apdb):
         count_limit = 65_535
         if 0 < config.batch_statement_limit < count_limit:
             count_limit = config.batch_statement_limit
+        size_limit = config.batch_size_limit if config.batch_size_limit > 0 else math.inf
 
         def _statement_chunks(
             statements: list[_BoundStatement],
@@ -2010,8 +2033,8 @@ class ApdbCassandra(Apdb):
             current_size = 0
             for stmt in statements:
                 stmt_size = stmt.size
-                if current_size + stmt_size > config.batch_size_limit or len(stmts) >= count_limit:
-                    assert stmts, "expect one or more statements here"
+                # A single statement can be larger than the limit.
+                if stmts and (current_size + stmt_size > size_limit or len(stmts) >= count_limit):
                     yield stmts, current_size
                     stmts = []
                     current_size = 0
@@ -2030,7 +2053,7 @@ class ApdbCassandra(Apdb):
             len(regular_batches) == 1
             and len(fsources_batches) == 1
             and len(regular_batches[0][0]) + len(fsources_batches[0][0]) <= count_limit
-            and regular_batches[0][1] + fsources_batches[0][1] < config.batch_size_limit
+            and regular_batches[0][1] + fsources_batches[0][1] <= size_limit
         ):
             # Merge into one list.
             statements_list = [

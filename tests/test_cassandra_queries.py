@@ -20,7 +20,13 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import unittest
+from datetime import datetime
+from typing import Any
 
+import numpy
+import pandas
+
+from lsst.dax.apdb.cassandra.cassandra_utils import literal
 from lsst.dax.apdb.cassandra.queries import Column, ColumnExpr, Delete, Insert, QExpr, Select, Update
 
 
@@ -314,6 +320,29 @@ class UpdateQueryTestCase(unittest.TestCase):
         query = query.where("x = {}", (10,))
         with self.assertRaisesRegex(RuntimeError, "UPDATE statement without SET clause"):
             query.render()
+
+
+class LiteralTestCase(unittest.TestCase):
+    """A test case for literal() method."""
+
+    def test_literal(self) -> None:
+        """Test conversion of values of different types."""
+        values: list[tuple[Any, Any]] = [
+            (1.5, 1.5),
+            (float("nan"), None),
+            (float("-inf"), None),
+            (numpy.float32(1.5), 1.5),
+            (numpy.float64("nan"), None),
+            (None, None),
+            (pandas.NA, None),
+            (7, 7),
+            (numpy.bool_(True), True),
+            ("nan", "nan"),
+            (datetime(1970, 1, 1, 0, 0, 1), 1000),
+        ]
+        for value, expected in values:
+            with self.subTest(value=value):
+                self.assertEqual(literal(value), expected)
 
 
 if __name__ == "__main__":

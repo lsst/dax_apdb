@@ -42,10 +42,13 @@ from typing import Any, cast
 import astropy.time
 
 from lsst.dax.apdb import Apdb, ApdbConfig
+from lsst.dax.apdb.apdbAdmin import DiaObjectLocator
 from lsst.dax.apdb.cassandra import ApdbCassandra
 from lsst.dax.apdb.cassandra.apdbCassandraAdmin import ApdbCassandraAdmin
 from lsst.dax.apdb.cassandra.partitioner import Partitioner
 from lsst.dax.apdb.tests import ApdbAdminTest, cassandra_mixin
+from lsst.dax.apdb.tests.data_factory import makeObjectCatalog
+from lsst.sphgeom import Angle, Circle, LonLat, UnitVector3d
 
 TEST_SCHEMA = os.path.join(os.path.abspath(os.path.dirname(__file__)), "config/schema-apdb+sso.yaml")
 
@@ -80,6 +83,27 @@ class ApdbCassandraAdminTestCase(cassandra_mixin.ApdbCassandraMixin, ApdbAdminTe
         config = self.make_instance()
         apdb = cast(ApdbCassandra, Apdb.from_config(config))
         return apdb.admin
+
+    def test_list_databases(self) -> None:
+        """Test list_databases() method."""
+        self.make_instance(prefix="Test_")
+        databases = ApdbCassandraAdmin.list_databases(self.cluster_host)
+        self.assertIn(self.keyspace, [database.name for database in databases])
+
+    def test_delete_records_prefix(self) -> None:
+        """Test delete_records() with two instances in the same keyspace."""
+        lonlat = LonLat.fromDegrees(45.0, 45.0)
+        region = Circle(UnitVector3d(lonlat), Angle.fromDegrees(0.1))
+        objects = makeObjectCatalog(lonlat, 3)
+        visit_time = astropy.time.Time("2025-06-01T00:00:00", format="isot", scale="tai")
+
+        apdbs = [Apdb.from_config(self.make_instance(prefix=prefix)) for prefix in ("", "Test_")]
+        for apdb in apdbs:
+            apdb.store(visit_time, objects)
+
+        locators = [DiaObjectLocator(diaObjectId=1, ra=45.0, dec=45.0)]
+        apdbs[1].admin.delete_records(locators, [], [])
+        self.assertEqual([len(apdb.getDiaObjects(region)) for apdb in apdbs], [3, 2])
 
     def test_extend_time_partitions(self) -> None:
         """Test extend_time_partitions() method."""
@@ -210,7 +234,7 @@ class ApdbCassandraAdminNoDiaObjectTestCase(ApdbCassandraAdminTimePartitionedTes
     """
 
     def make_instance(self, **kwargs: Any) -> ApdbConfig:
-        return super().make_instance(enable_replica=True, replica_skips_diaobjects=True)
+        return super().make_instance(enable_replica=True, replica_skips_diaobjects=True, **kwargs)
 
 
 if __name__ == "__main__":

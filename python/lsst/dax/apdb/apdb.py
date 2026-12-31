@@ -334,6 +334,13 @@ class Apdb(ABC):
         present : `bool`
             `True` if given visit/detector combination was stored in APDB,
             `False` otherwise.
+
+        Notes
+        -----
+        This method is for checks shortly after processing of a visit, e.g. to
+        decide whether it can be repeated. An implementation may keep the
+        record of a visit for a limited time, and return `False` for older
+        visits. Cassandra implementation keeps it for 24 hours.
         """
         raise NotImplementedError()
 
@@ -450,13 +457,16 @@ class Apdb(ABC):
     @abstractmethod
     def resetDedup(self, dedup_time: astropy.time.Time | None = None) -> None:
         """Delete deduplication-related data and remember deduplication time.
-        Deduplication data generated before ``dedup_time`` will be erased.
+        Deduplication data generated before ``dedup_time`` will not be returned
+        by the next call to `getDiaObjectsForDedup`, and may be erased.
 
         Parameters
         ----------
         dedup_time : `astropy.time.Time`, optional
             Time of the last deduplication, current time is used if not
-            provided.
+            provided. This should be a time before the call to
+            `getDiaObjectsForDedup`, otherwise DiaObjects that were stored
+            after that call are never deduplicated.
         """
         raise NotImplementedError()
 

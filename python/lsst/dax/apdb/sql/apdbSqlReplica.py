@@ -25,6 +25,7 @@ from __future__ import annotations
 
 __all__ = ["ApdbSqlReplica"]
 
+import datetime
 import json
 import logging
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -189,7 +190,11 @@ class ApdbSqlReplica(ApdbReplica):
                 result = conn.execution_options(stream_results=True, max_row_buffer=10000).execute(query)
                 ids = []
                 for row in result:
-                    last_update_time = astropy.time.Time(row[1].timestamp(), format="unix_tai")
+                    timestamp = row[1]
+                    if timestamp.tzinfo is None:
+                        # SQLite does not keep time zone, it is always UTC.
+                        timestamp = timestamp.replace(tzinfo=datetime.UTC)
+                    last_update_time = astropy.time.Time(timestamp.timestamp(), format="unix_tai")
                     ids.append(ReplicaChunk(id=row[0], last_update_time=last_update_time, unique_id=row[2]))
                 timer.add_values(row_count=len(ids))
                 return ids
@@ -199,13 +204,19 @@ class ApdbSqlReplica(ApdbReplica):
         if not self._schema.replication_enabled:
             raise ValueError("APDB is not configured for replication")
 
-        table = self._schema.get_table(ExtraTables.ApdbReplicaChunks)
+        # Rows of other chunk tables are removed by a foreign key constraint,
+        # but the table with update records does not have it.
+        tables = [self._schema.get_table(ExtraTables.ApdbReplicaChunks)]
+        try:
+            tables.append(self._schema.get_table(ExtraTables.ApdbUpdateRecordChunks))
+        except ValueError:
+            # Table does not exist yet.
+            pass
         chunk_list = list(chunks)
-        where_clause = table.columns["apdb_replica_chunk"].in_(chunk_list)
-        stmt = table.delete().where(where_clause)
         with self._timer("chunks_delete_time") as timer:
             with self._engine.begin() as conn:
-                conn.execute(stmt)
+                for table in tables:
+                    conn.execute(table.delete().where(table.columns["apdb_replica_chunk"].in_(chunk_list)))
             timer.add_values(row_count=len(chunk_list))
 
     def getTableDataChunks(self, table: ApdbTables, chunks: Iterable[int]) -> ApdbTableData:

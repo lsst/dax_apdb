@@ -32,6 +32,7 @@ __all__ = [
 ]
 
 import logging
+import math
 import warnings
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from datetime import datetime, timedelta
@@ -378,6 +379,10 @@ def select_concurrent(
 
 def literal(v: Any) -> Any:
     """Transform object into a value for the query."""
+    # Most of the values are Python floats, for a single value math.isfinite is
+    # much faster than numpy.
+    if type(v) is float:
+        return v if math.isfinite(v) else None
     if v is None or v is pandas.NA:
         v = None
     elif isinstance(v, datetime):
