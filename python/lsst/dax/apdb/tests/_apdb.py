@@ -1179,6 +1179,10 @@ class ApdbTest(TestCaseMixin, ABC):
                     # Input records are ordered, output will be ordered too.
                     self.assertEqual(records_returned, records)
 
+                    # Update records are deleted together with their chunk.
+                    apdb_replica.deleteReplicaChunks([chunk.id])
+                    self.assertEqual(len(apdb_replica.getUpdateRecordChunks([chunk.id])), 0)
+
     @abstractmethod
     def store_update_records(self, apdb: Apdb, records: list[ApdbUpdateRecord], chunk: ReplicaChunk) -> None:
         """Store update records in database, must be overriden in subclass."""

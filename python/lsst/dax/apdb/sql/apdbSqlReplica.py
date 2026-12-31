@@ -199,13 +199,19 @@ class ApdbSqlReplica(ApdbReplica):
         if not self._schema.replication_enabled:
             raise ValueError("APDB is not configured for replication")
 
-        table = self._schema.get_table(ExtraTables.ApdbReplicaChunks)
+        # Rows of other chunk tables are removed by a foreign key constraint,
+        # but the table with update records does not have it.
+        tables = [self._schema.get_table(ExtraTables.ApdbReplicaChunks)]
+        try:
+            tables.append(self._schema.get_table(ExtraTables.ApdbUpdateRecordChunks))
+        except ValueError:
+            # Table does not exist yet.
+            pass
         chunk_list = list(chunks)
-        where_clause = table.columns["apdb_replica_chunk"].in_(chunk_list)
-        stmt = table.delete().where(where_clause)
         with self._timer("chunks_delete_time") as timer:
             with self._engine.begin() as conn:
-                conn.execute(stmt)
+                for table in tables:
+                    conn.execute(table.delete().where(table.columns["apdb_replica_chunk"].in_(chunk_list)))
             timer.add_values(row_count=len(chunk_list))
 
     def getTableDataChunks(self, table: ApdbTables, chunks: Iterable[int]) -> ApdbTableData:
