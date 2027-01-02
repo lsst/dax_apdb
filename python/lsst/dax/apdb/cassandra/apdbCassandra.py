@@ -32,7 +32,7 @@ import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Set
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 import pandas
@@ -127,6 +127,64 @@ class _BoundStatement:
         size += 16
 
         return size
+
+
+class _UpdateMetrics(NamedTuple):
+    """Per-table metrics for stored records."""
+
+    row_count: int = 0
+    """Number of rows in update."""
+
+    sum_size: int = 0
+    """An estimate of the total size of data stored."""
+
+    def update(self, statements: list[_BoundStatement]) -> _UpdateMetrics:
+        """Update metrics from a list of statements.
+
+        Parameters
+        ----------
+        statements
+            List of statements.
+
+        Returns
+        -------
+        metrics
+            Updated instance.
+        """
+        return _UpdateMetrics(
+            row_count=self.row_count + len(statements),
+            sum_size=self.sum_size + sum(stmt.size for stmt in statements),
+        )
+
+
+class _TableMetrics:
+    """Per-table metrics for stored records."""
+
+    def __init__(self) -> None:
+        self.metrics: dict[ApdbTables | ExtraTables, _UpdateMetrics] = {}
+
+    def update(self, table: ApdbTables | ExtraTables, statements: list[_BoundStatement]) -> None:
+        """Update metrics in-place from a list of statements.
+
+        Parameters
+        ----------
+        table
+            Table used in statements.
+        statements
+            List of statements.
+        """
+        if statements:
+            self.metrics[table] = self.metrics.get(table, _UpdateMetrics()).update(statements)
+
+    @property
+    def row_count(self) -> int:
+        """Total count of all updates (`int`)."""
+        return sum(m.row_count for m in self.metrics.values())
+
+    @property
+    def sum_size(self) -> int:
+        """Estimate of a total size of all updates (`int`)."""
+        return sum(m.sum_size for m in self.metrics.values())
 
 
 class ApdbCassandra(Apdb):
@@ -710,6 +768,8 @@ class ApdbCassandra(Apdb):
         regular_inserts: list[_BoundStatement] = []
         fsources_inserts: list[_BoundStatement] = []
 
+        table_metrics = _TableMetrics()
+
         if visit_detector:
             # Typically there is only one entry, do not bother with
             # concurrency.
@@ -735,18 +795,22 @@ class ApdbCassandra(Apdb):
 
         # fill region partition column for DiaObjects
         objects = self._add_apdb_part(objects)
-        regular_inserts += self._storeDiaObjects(objects, visit_time, replica_chunk)
+        regular_inserts += self._storeDiaObjects(
+            objects, visit_time, replica_chunk, table_metrics=table_metrics
+        )
 
         if sources is not None and len(sources) > 0:
             # copy apdb_part column from DiaObjects to DiaSources
             sources = self._add_apdb_part(sources)
-            subchunk, inserts = self._storeDiaSources(ApdbTables.DiaSource, sources, replica_chunk)
-            regular_inserts += inserts
+            regular_inserts += self._storeDiaSources(
+                ApdbTables.DiaSource, sources, replica_chunk, table_metrics=table_metrics
+            )
 
         if forced_sources is not None and len(forced_sources) > 0:
             forced_sources = self._add_apdb_part(forced_sources)
-            _, inserts = self._storeDiaSources(ApdbTables.DiaForcedSource, forced_sources, replica_chunk)
-            fsources_inserts += inserts
+            fsources_inserts += self._storeDiaSources(
+                ApdbTables.DiaForcedSource, forced_sources, replica_chunk, table_metrics=table_metrics
+            )
 
         if regular_inserts or fsources_inserts:
             assert config.atomic_updates, "Can only happen when atomic_updates is set"
@@ -767,6 +831,14 @@ class ApdbCassandra(Apdb):
                     num_batches=len(batches),
                     max_batch_size=max_batch_size,
                     sum_size=sum_size,
+                )
+
+            # Generate per-table metrics in addtion to multi-table metrics.
+            for table, metrics in table_metrics.metrics.items():
+                _MON.add_record(
+                    "insert_time",
+                    tags={"table": table.table_name(), "method": "store"},
+                    values={"row_count": metrics.row_count, "sum_size": metrics.sum_size},
                 )
 
     def reassignDiaSourcesToDiaObjects(
@@ -1519,7 +1591,11 @@ class ApdbCassandra(Apdb):
         return [_BoundStatement(*item) for item in all_updates]
 
     def _storeDiaObjects(
-        self, objs: pandas.DataFrame, visit_time: astropy.time.Time, replica_chunk: ReplicaChunk | None
+        self,
+        objs: pandas.DataFrame,
+        visit_time: astropy.time.Time,
+        replica_chunk: ReplicaChunk | None,
+        table_metrics: _TableMetrics,
     ) -> list[_BoundStatement]:
         """Store catalog of DiaObjects from current visit.
 
@@ -1531,6 +1607,8 @@ class ApdbCassandra(Apdb):
             Time of the current visit.
         replica_chunk : `ReplicaChunk` or `None`
             Replica chunk identifier if replication is configured.
+        table_metrics : `_TableMetrics`
+            Per-table to its metrics, updated in place.
 
         Returns
         -------
@@ -1557,7 +1635,9 @@ class ApdbCassandra(Apdb):
         if context.schema.check_column(ApdbTables.DiaObjectLast, validity_start_column):
             extra_columns[validity_start_column] = timestamp
 
-        updates += self._storeObjectsPandas(objs, ApdbTables.DiaObjectLast, extra_columns=extra_columns)
+        updates += self._storeObjectsPandas(
+            objs, ApdbTables.DiaObjectLast, extra_columns=extra_columns, table_metrics=table_metrics
+        )
 
         extra_columns[validity_start_column] = timestamp
         visit_time_part = context.partitioner.time_partition(visit_time)
@@ -1572,7 +1652,11 @@ class ApdbCassandra(Apdb):
         # configured to always store them.
         if replica_chunk is None or not config.replica_skips_diaobjects:
             updates += self._storeObjectsPandas(
-                objs, ApdbTables.DiaObject, extra_columns=extra_columns, time_part=time_part
+                objs,
+                ApdbTables.DiaObject,
+                extra_columns=extra_columns,
+                time_part=time_part,
+                table_metrics=table_metrics,
             )
 
         if replica_chunk is not None:
@@ -1584,7 +1668,9 @@ class ApdbCassandra(Apdb):
                 # that different clients could wrtite to different partitions.
                 # This makes it not exactly reproducible.
                 extra_columns["apdb_replica_subchunk"] = random.randrange(config.replica_sub_chunk_count)
-            updates += self._storeObjectsPandas(objs, table, extra_columns=extra_columns)
+            updates += self._storeObjectsPandas(
+                objs, table, extra_columns=extra_columns, table_metrics=table_metrics
+            )
 
         # Store copy of the records in dedup table.
         if context.has_dedup_table:
@@ -1593,7 +1679,9 @@ class ApdbCassandra(Apdb):
                 "dedup_part": random.randrange(config.partitioning.num_part_dedup),
                 validity_start_column: timestamp,
             }
-            updates += self._storeObjectsPandas(objs, table, extra_columns=extra_columns)
+            updates += self._storeObjectsPandas(
+                objs, table, extra_columns=extra_columns, table_metrics=table_metrics
+            )
 
         return updates
 
@@ -1602,7 +1690,9 @@ class ApdbCassandra(Apdb):
         table_name: ApdbTables,
         sources: pandas.DataFrame,
         replica_chunk: ReplicaChunk | None,
-    ) -> tuple[int | None, list[_BoundStatement]]:
+        *,
+        table_metrics: _TableMetrics,
+    ) -> list[_BoundStatement]:
         """Store catalog of DIASources or DIAForcedSources from current visit.
 
         Parameters
@@ -1638,19 +1728,23 @@ class ApdbCassandra(Apdb):
             self._check_time_partitions(tp_sources["apdb_time_part"], time_partitions_range)
         extra_columns: dict[str, Any] = {}
         if not config.partitioning.time_partition_tables:
-            updates += self._storeObjectsPandas(tp_sources, table_name)
+            updates += self._storeObjectsPandas(tp_sources, table_name, table_metrics=table_metrics)
         else:
             # Group by time partition
             partitions = set(tp_sources["apdb_time_part"])
             if len(partitions) == 1:
                 # Single partition - just save the whole thing.
                 time_part = partitions.pop()
-                updates += self._storeObjectsPandas(sources, table_name, time_part=time_part)
+                updates += self._storeObjectsPandas(
+                    sources, table_name, time_part=time_part, table_metrics=table_metrics
+                )
             else:
                 # group by time partition.
                 for time_part, sub_frame in tp_sources.groupby(by="apdb_time_part"):
                     sub_frame = sub_frame.drop(columns="apdb_time_part")
-                    updates += self._storeObjectsPandas(sub_frame, table_name, time_part=time_part)
+                    updates += self._storeObjectsPandas(
+                        sub_frame, table_name, time_part=time_part, table_metrics=table_metrics
+                    )
 
         subchunk: int | None = None
         if replica_chunk is not None:
@@ -1667,9 +1761,11 @@ class ApdbCassandra(Apdb):
                     extra_table = ExtraTables.DiaSourceChunks
                 else:
                     extra_table = ExtraTables.DiaForcedSourceChunks
-            updates += self._storeObjectsPandas(sources, extra_table, extra_columns=extra_columns)
+            updates += self._storeObjectsPandas(
+                sources, extra_table, extra_columns=extra_columns, table_metrics=table_metrics
+            )
 
-        return subchunk, updates
+        return updates
 
     def _check_time_partitions(
         self, partitions: Iterable[int], time_partitions_range: ApdbCassandraTimePartitionRange
@@ -1703,6 +1799,8 @@ class ApdbCassandra(Apdb):
         self,
         records: pandas.DataFrame,
         table_name: ApdbTables | ExtraTables,
+        *,
+        table_metrics: _TableMetrics,
         extra_columns: Mapping | None = None,
         time_part: int | None = None,
     ) -> list[_BoundStatement]:
@@ -1803,6 +1901,7 @@ class ApdbCassandra(Apdb):
             queries = []
             for key_values in values_by_key.values():
                 queries += [_BoundStatement(statement, tuple(values)) for values in key_values]
+            table_metrics.update(table_name, queries)
             return queries
         else:
             batches = []
